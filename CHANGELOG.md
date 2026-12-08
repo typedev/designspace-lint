@@ -5,6 +5,94 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Two segments of an outline that cross between masters, where no master
+crosses them, get their own code, 4.35, in the `--topology` phase.
+
+### Added
+
+- **4.35 SEGMENTS_CROSS**, warning, group `topology` (with `--topology`
+  only). Font-Rover asked for it. Think of an overlap closed into a corner:
+  the corner lies on the outline in every master and is buried in none, so
+  4.27 has nothing to follow when it swings across another edge between
+  masters. 4.32 and 4.33 look at one segment at a time. Which side of an
+  edge a vertex lies on is a product of two quantities linear in the master
+  weights. So it can change between two masters that agree on it.
+  - The glyph is sampled where 4.27 samples it (`topology_axes_between`;
+    `raw_data["axesBetween"]`). Every pair of segments is compared, in one
+    contour or across two, except segments next to each other in a contour.
+  - A crossing counts as new when the two segments and the ones next to
+    each cross more often there than in any master. A crossing that every
+    master has and that moves onto the neighbouring segment on the way is
+    the same crossing. A crossing that a master has is a transition the
+    designer drew.
+  - It is reported only where it shows: where the ink pinches at the
+    crossing. The ink fills two opposite corners around it and leaves the
+    other two empty, so the outline turns inside out there (a spike, a notch
+    or a sliver). Two inked parts that overlap fill three corners. That is
+    their union, and nothing shows wrong, so parts that run into each other
+    between masters are not reported (the gap that closes is another
+    measure). A buried point that comes out makes such a union as well, and
+    stays with 4.27.
+  - `depth` is how far the crossing reaches at the worst location: how far
+    the region it closes with a neighbouring crossing reaches past the other
+    branch of the outline. It is never more than the distance from the
+    nearest end of either segment to the other segment, since moving that
+    end undoes the crossing. To count, the depth must exceed
+    `topology_tolerance` and 0.5 units (twice the flattening error,
+    `topology.CROSSING_PRECISION`).
+  - A crossing that traces another finding at its worst location is left to
+    that finding. That is the case when an end of either segment is a 4.27
+    point that comes out at least as far there (less the tolerance), when a
+    4.32 vector in either segment or next to it points against the default
+    master's there, or when a 4.33 curve among them loops there. A 4.27
+    point can come out less far, because 4.27 measures to the nearest edge,
+    which can belong to another part of the outline. Then the crossing is
+    still reported, and its item names the point in `buriedPoints`.
+  - One finding per glyph and discrete slice. `raw_data["crossings"]` lists
+    each pair, worst first, with these keys: `segments` (each `{"contour",
+    "point", "endPoint"}`), `depth`, `location` / `normalizedLocation`,
+    `points` (where the two cross there), `crossing` / `checked` and, when
+    there are any, `buriedPoints` (`{"contour", "point", "depth"}`). The
+    finding's own `location` / `normalizedLocation` are those of the worst
+    pair. `tolerance`, `axesBetween` and `correspondence` are as for 4.27.
+  - The rule is public: `topology.segment_crossings(masters, sampling,
+    tolerance)` returns `topology.Crossing`s.
+  - On a large 4-axis designspace (84 masters) it reports one glyph, the
+    figure-two alternate Font-Rover found, drawn as one self-overlapping
+    contour. Its closed corner crosses the diagonal's left edge by up to 32
+    units, near contrast=100 width=130 weight=900 (slant -20). The intended
+    overlaps of its bowl are not reported, and neither are the moments when
+    those overlaps move onto the next segment (the pairs Font-Rover counted
+    at 109 and 15 locations). On the copy measured, the corner's points are
+    buried in some masters, so 4.27 reports them as well: 10.4 units out
+    there, measured to the bar's top edge. On GoogleSansFlex it reports two
+    glyphs: a sliver where two curves of g's ear cross (6.8 units), and
+    six.denominator's stroke against its bowl at the thinnest weight (4.1
+    units). One crossing in Khook is left to the 4.27 points it traces. All
+    other findings are the same on both families.
+  - Timing of a full run with `--topology`: on the 84-master designspace
+    87.3 s before, 93.2 s now (+7 %); on GoogleSansFlex 213.9 s before,
+    223.4 s now (+4 %). The scan stays cheap because of three things. Every
+    sampled location lies in a cell of the master grid, and so does each
+    piece of the outline. Two pieces that are apart at every corner of a
+    cell are apart everywhere in it, and a blend of their gaps bounds the
+    gap at each sample. Pairs that some master crosses are left out of the
+    scan, and they are 99.8 % of all crossings found.
+
+### For consumers
+
+- New code 4.35 in `CODES`: group `topology`, warning, `topology_only`,
+  locator `glyphName`. Its raw keys are `axesBetween`, `correspondence`,
+  `crossings`, `location`, `normalizedLocation` and `tolerance`.
+  `RAW_KEYS["crossings"]` describes each item. `RAW_KEYS["location"]` and
+  `RAW_KEYS["tolerance"]` now mention 4.35.
+- New public names in `designspace_lint.topology`: `segment_crossings`,
+  `Crossing` and `CROSSING_PRECISION`.
+- `topology_tolerance` (`--topology-tolerance`) also applies to 4.35.
+- No other code changes.
+
 ## [0.12.0] - 2026-12-08
 
 A segment that is a line in some masters and a curve in others gets its

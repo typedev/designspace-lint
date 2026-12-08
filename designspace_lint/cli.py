@@ -91,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         metavar="UNITS",
-        help="Units a buried point may come out and still count as on the edge (default 1)",
+        help="Units a buried point may come out, or two segments cross, and still count as "
+        "on the edge (default 1)",
     )
     parser.add_argument(
         "--topology-axes-between",

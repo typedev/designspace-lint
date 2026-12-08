@@ -509,3 +509,201 @@ def test_inside_a_cell_points_blend_their_corners_exactly():
         where = [sampling.location(lo, fr) for lo, fr in zip(lower, frac, strict=True)]
         exact = np.einsum("lm,mpk->lpk", topology.master_scalars_at(model, where), points)
         assert np.abs(blended - exact).max() < 1e-9
+
+
+# --- segments that cross between masters (4.35) ------------------------------
+
+from designspace_lint.checkers.topology import SEGMENTS_CROSS  # noqa: E402
+
+
+def _tip(tip, clockwise=False, base=300):
+    """A triangle with its tip at `tip` and its base `base` units right of it
+    (left when negative); clockwise, a counter."""
+    x, y = tip
+    points = [(x, y), (x + base, y - 50), (x + base, y + 50)]
+    return [points[0], points[2], points[1]] if clockwise == (base > 0) else points
+
+
+def _stem_with(light_tip, bold_tip, clockwise=True, base=300, bar=None):
+    """The stem of `_k` with a triangle (or `bar(tip)`) at the tips given."""
+    shape = bar or (lambda tip: _tip(tip, clockwise, base))
+    light = FakeGlyph("K", contours=[[(0, 0), (100, 0), (100, 700), (0, 700)], shape(light_tip)])
+    bold = FakeGlyph("K", contours=[[(0, 0), (100, 0), (500, 700), (0, 700)], shape(bold_tip)])
+    return _two(light, bold)
+
+
+def test_a_counter_corner_that_breaks_out_of_the_stem_halfway_crosses():
+    # the counter's tip is 5 units inside the stem's right edge in both
+    # masters, 63.9 out at weight 500 -- as the tip of `_k`, but a counter's
+    # corner is not buried (ink on one side only), so only the crossing shows
+    (finding,) = _codes(_stem_with((95, 100), (437.86, 600), base=-300), SEGMENTS_CROSS)
+
+    assert effective_severity(finding) == SEVERITY_DESIGN
+    assert finding.glyph_name == "K"
+    assert finding.raw_data["normalizedLocation"] == {"Weight": 0.5}
+    assert finding.raw_data["location"] == {"Weight": 500.0}
+    assert finding.raw_data["axesBetween"] is None
+    crossings = finding.raw_data["crossings"]
+    assert [c["segments"] for c in crossings] == [
+        [{"contour": 0, "point": 1, "endPoint": 2}, {"contour": 1, "point": 0, "endPoint": 1}],
+        [{"contour": 0, "point": 1, "endPoint": 2}, {"contour": 1, "point": 2, "endPoint": 0}],
+    ]
+    for crossing in crossings:
+        assert crossing["depth"] == pytest.approx(63.9, abs=0.2)
+        assert crossing["normalizedLocation"] == {"Weight": 0.5}
+        assert 0 < crossing["crossing"] <= crossing["checked"]
+        ((x, y),) = crossing["points"]
+        assert x == pytest.approx(100 + 400 * y / 700 / 2, abs=0.5)  # on the stem's edge
+    assert "Weight=500" in finding.location
+    assert not _codes(_stem_with((95, 100), (437.86, 600), base=-300), BURIED_POINT_SURFACES)
+
+
+def test_the_tolerance_decides_how_deep_a_crossing_must_be():
+    entry = _stem_with((95, 100), (437.86, 600), base=-300)
+    found = [r for r in lint(entry, topology=True, phases=["topology"], topology_tolerance=100)]
+    assert [r for r in found if r.code == SEGMENTS_CROSS] == []
+
+
+def test_a_crossing_a_master_has_is_not_reported():
+    # in Bold the counter's tip is out of the stem already
+    assert _codes(_stem_with((95, 100), (452.86, 600), base=-300), SEGMENTS_CROSS) == []
+
+
+def test_a_counter_running_into_the_stem_cuts_it_and_is_reported():
+    # the tip is 5 units outside in both masters and 66 inside halfway
+    (finding,) = _codes(_stem_with((105, 600), (162.14, 100)), SEGMENTS_CROSS)
+    assert finding.raw_data["normalizedLocation"] == {"Weight": 0.5}
+
+
+def test_inked_parts_that_run_into_each_other_are_not_reported():
+    # the same, drawn as ink: the overlap is their union, nothing shows wrong
+    assert _codes(_stem_with((105, 600), (162.14, 100), clockwise=False), SEGMENTS_CROSS) == []
+
+
+def test_a_buried_point_that_comes_out_is_left_to_4_27():
+    # an inked arm whose tip is buried near the left edge of a leaning stem
+    # and pokes out through it halfway: a union of two inks, so no crossing
+    def arm(tip):
+        x, y = tip
+        return [(x, y), (x + 300, y - 50), (x + 300, y + 50)]
+
+    light = FakeGlyph("K", contours=[[(0, 0), (100, 0), (100, 700), (0, 700)], arm((5, 600))])
+    bold = FakeGlyph("K", contours=[[(0, 0), (100, 0), (500, 700), (400, 700)], arm((62.14, 100))])
+    entry = _two(light, bold)
+    (surfacing,) = _codes(entry, BURIED_POINT_SURFACES)
+    assert (
+        surfacing.raw_data["points"][0]["contour"],
+        surfacing.raw_data["points"][0]["point"],
+    ) == (1, 0)
+    assert _codes(entry, SEGMENTS_CROSS) == []
+
+
+def test_a_crossing_that_moves_onto_the_next_segment_is_the_same_crossing():
+    # a bar across the stem whose top edge has a point P on it: in both
+    # masters P lies outside the stem and the edge crosses it left of P;
+    # halfway P is inside and the crossing is right of P, on the other half
+    def bar(tip):
+        x, y = tip
+        return [(x - 600, y - 40), (x + 200, y - 40), (x + 200, y), (x, y), (x - 600, y)]
+
+    entry = _stem_with((105, 600), (162.14, 100), bar=bar)
+    assert _codes(entry, SEGMENTS_CROSS) == []
+    masters = topology.GlyphMasters(
+        "K",
+        ("Light", "Bold"),
+        __import__("fontTools.varLib.models", fromlist=["VariationModel"]).VariationModel(
+            [{}, {"Weight": 1.0}], axisOrder=["Weight"]
+        ),
+        np.array(
+            [
+                [(0, 0), (100, 0), (100, 700), (0, 700), *bar((105, 600))],
+                [(0, 0), (100, 0), (500, 700), (0, 700), *bar((162.14, 100))],
+            ],
+            dtype=float,
+        ),
+        np.array([3, 8]),
+        np.array([topology.TAG_ON] * 9, dtype=np.int8),
+        {"Weight": (0, 0, 1000)},
+    )
+    assert topology.segment_crossings(masters) == []
+
+
+def test_parts_on_one_line_never_cross():
+    light = FakeGlyph(
+        "K",
+        contours=[
+            [(0, 0), (100, 0), (100, 700), (0, 700)],
+            [(50, 0), (300, 0), (300, 50), (50, 50)],
+        ],
+    )
+    bold = FakeGlyph(
+        "K",
+        contours=[
+            [(0, 0), (100, 0), (500, 700), (0, 700)],
+            [(50, 0), (333.3, 0), (333.3, 50), (50, 50)],
+        ],
+    )
+    assert _codes(_two(light, bold), SEGMENTS_CROSS) == []
+
+
+def test_a_host_can_ask_for_the_crossings_of_one_glyph():
+    from fontTools.varLib.models import VariationModel
+
+    contours = [[(0, 0), (100, 0), (100, 700), (0, 700)], _tip((95, 100), True, -300)]
+    bold = [[(0, 0), (100, 0), (500, 700), (0, 700)], _tip((437.86, 600), True, -300)]
+    masters = topology.GlyphMasters(
+        "K",
+        ("Light", "Bold"),
+        VariationModel([{}, {"Weight": 1.0}], axisOrder=["Weight"]),
+        np.array([[p for c in contours for p in c], [p for c in bold for p in c]], dtype=float),
+        np.array([3, 6]),
+        np.array([topology.TAG_ON] * 7, dtype=np.int8),
+        {"Weight": (0, 0, 1000)},
+    )
+    crossings = topology.segment_crossings(masters)
+    assert [c.segments for c in crossings] == [((0, 1, 2), (1, 0, 1)), ((0, 1, 2), (1, 2, 0))]
+    assert crossings[0].location == {"Weight": 0.5}
+    assert crossings[0].depth == pytest.approx(63.9, abs=0.2)
+    assert topology.segment_crossings(masters, tolerance=100) == []
+
+
+def test_a_crossing_that_traces_another_finding_there_is_left_to_it():
+    from designspace_lint.checkers.topology import _without_traces
+
+    from fontTools.varLib.models import VariationModel
+
+    contours = [[(0, 0), (100, 0), (100, 700), (0, 700)], _tip((95, 100), True, -300)]
+    bold = [[(0, 0), (100, 0), (500, 700), (0, 700)], _tip((437.86, 600), True, -300)]
+    masters = topology.GlyphMasters(
+        "K",
+        ("Light", "Bold"),
+        VariationModel([{}, {"Weight": 1.0}], axisOrder=["Weight"]),
+        np.array([[p for c in contours for p in c], [p for c in bold for p in c]], dtype=float),
+        np.array([3, 6]),
+        np.array([topology.TAG_ON] * 7, dtype=np.int8),
+        {"Weight": (0, 0, 1000)},
+    )
+    crossings = topology.segment_crossings(masters)
+
+    class Out:
+        candidates = [True]
+
+        def __init__(self, points, depth):
+            self.points, self.depth = points, depth
+
+        def at(self, location):
+            return [(c, p, self.depth, (0.0, 0.0)) for c, p in self.points]
+
+    def kept(*args):
+        return [(c.segments, buried) for c, buried in _without_traces(masters, crossings, *args)]
+
+    both = [c.segments for c in crossings]
+    assert kept(Out([], 0), [], []) == [(segments, []) for segments in both]
+    # the counter's tip, the end both its crossing segments share, comes out
+    # as far there: 4.27 says it all
+    assert kept(Out([(1, 0)], 63.0), [], []) == []
+    # ... or less far: the crossing stays, and names the point
+    assert kept(Out([(1, 0)], 10.0), [], []) == [(segments, [(1, 0, 10.0)]) for segments in both]
+    # a vector inside one of the segments, the same way there as in the default
+    flipped = topology.Turnover(1, 0, 1, "line", {"Weight": 0.5}, 1)
+    assert len(kept(Out([], 0), [flipped], [])) == 2

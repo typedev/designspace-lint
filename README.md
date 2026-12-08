@@ -63,12 +63,17 @@ instances (per axis the masters' values, the ends, the default, and the
 quarters between them) and reports a hidden point that comes out (4.27), and
 one some masters hide and others leave outside (4.28), and the vector from a
 point to the next that turns over on the way, a handle turned through its
-point or two handles swapped (4.32), and cubic curves that loop (4.33). Each glyph is
+point or two handles swapped (4.32), cubic curves that loop (4.33), and two
+segments that cross where no master crosses them (4.35): the corner left
+where an overlap was closed lies on the outline in every master, buried
+nowhere, and between them it can swing across another edge and turn the
+outline inside out (a spike, a notch, a sliver). Two inked parts that overlap
+a little more than in the masters are their union and are not reported. Each glyph is
 interpolated over the masters that draw it, as varLib does with a sparse
 master. It needs NumPy (the `topology` extra), and on a large family it adds
 about as much as the rest of the run, so it is off by default.
 `topology_tolerance` (`--topology-tolerance`, default 1 unit) is how far a
-point may come out and still count as on the edge. The rule is public in
+point may come out, or two segments cross, and still count as on the edge. The rule is public in
 `designspace_lint.topology`, so an editor can mark the points live with
 `BuriedPointChecker(...).at(location)`.
 
@@ -155,7 +160,7 @@ changelog has a "For consumers" section.
 | 1 Geometry | axis minimum/default/maximum, mappings, duplicate names and tags, discrete axis values, **avar2 mappings**: from the default, duplicate inputs, unknown axes, clamped values, outputs past the masters, chains; the declared `<variable-fonts>` |
 | 2 Sources | locations (as written in the file, before fontTools drops unknown axes), missing UFOs, duplicate locations as varLib compares them, the default, sources off a discrete axis' values |
 | 3 Instances | instance locations and names, unknown location labels, one name at two locations |
-| 4 Glyphs | master compatibility: contours, points, curve types (**a segment that is a line in some masters and a curve in others, named so that an editor can draw the line as a curve**), components, anchors, unicodes, contour direction, empty glyphs, **how far along each axis a glyph actually reaches**, components in a ring or of a missing glyph, open contours, contours that run the wrong way (a filled counter, a bar or an accent that cuts a hole where it overlaps), and with `--interpolatable` start points, contour order and shapes that thin out or kink, and with `--topology` hidden points that come out of the ink, segments that turn over and curves that loop, between the masters |
+| 4 Glyphs | master compatibility: contours, points, curve types (**a segment that is a line in some masters and a curve in others, named so that an editor can draw the line as a curve**), components, anchors, unicodes, contour direction, empty glyphs, **how far along each axis a glyph actually reaches**, components in a ring or of a missing glyph, open contours, contours that run the wrong way (a filled counter, a bar or an accent that cuts a hole where it overlaps), and with `--interpolatable` start points, contour order and shapes that thin out or kink, and with `--topology` hidden points that come out of the ink, segments that turn over, curves that loop and segments that cross, between the masters |
 | 5 Kerning | kerning groups, masters with no kerning, a glyph in two groups of one side |
 | 6 Font Info | units per em, required fields, values that differ |
 | 7 Rules | rule conditions, rules that never apply, rule glyphs missing from the default master, **overlapping rules** |

@@ -154,12 +154,13 @@ class Linter:
                 "interpolation", "construction", "topology"). The engine still
                 splits by discrete axes.
             topology: also sample the outlines between the masters for
-                buried points that come out of the ink (4.27, 4.28). Needs
-                NumPy (``designspace-lint[topology]``); raises ImportError
-                without it.
-            topology_tolerance: units a buried point may come out and still
-                count as on the edge (default 1; 0 reports any deviation
-                the measurement can tell).
+                buried points that come out of the ink (4.27, 4.28),
+                segments that turn over (4.32), curves that loop (4.33) and
+                segments that cross (4.35). Needs NumPy
+                (``designspace-lint[topology]``); raises ImportError without it.
+            topology_tolerance: units a buried point may come out, or two
+                segments cross, and still count as on the edge (default 1; 0
+                reports any deviation the measurement can tell).
             topology_axes_between: how the outlines are sampled: "auto" (the
                 whole product of the per-axis values up to
                 ``topology.AUTO_LIMIT`` locations per glyph, at most two axes

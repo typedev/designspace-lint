@@ -109,11 +109,13 @@ def iter_lint(
             "geometry" always run.
         glyphs: check only these glyphs in the glyph phases.
         topology: also sample the outlines between the masters for buried
-            points that come out of the ink (4.27, 4.28); see
-            :mod:`designspace_lint.topology`. Needs NumPy: install
-            ``designspace-lint[topology]``.
-        topology_tolerance: units a buried point may come out and still count
-            as on the edge (default 1; 0 for any deviation).
+            points that come out of the ink (4.27, 4.28), segments that turn
+            over (4.32), curves that loop (4.33) and segments that cross
+            (4.35); see :mod:`designspace_lint.topology`. Needs NumPy:
+            install ``designspace-lint[topology]``.
+        topology_tolerance: units a buried point may come out, or two
+            segments cross, and still count as on the edge (default 1; 0 for
+            any deviation).
         topology_axes_between: how the outlines are sampled: "auto" (the whole
             product of the per-axis values while it stays small, at most two
             axes between master values at once above that), None (the whole

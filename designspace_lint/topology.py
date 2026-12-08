@@ -57,6 +57,16 @@ default) at most two axes sit between grid values at once, 64 000 on that
 did, but a point can come out only where three axes are halfway at once,
 and the worst depth it reports can be lower (by up to 4 units there).
 
+A corner that lies on the outline in every master -- the corner left where an
+overlap was closed -- is buried nowhere, yet between masters it can swing
+across another edge, and the outline crosses itself there in a way no master
+does (`segment_crossings`, 4.35). Which side of an edge a vertex is on is a
+product of two linear terms too, so two segments can cross between two
+masters that both keep them apart. It is reported where the ink pinches at
+the crossing (filled in two opposite corners around it, empty in the other
+two: the outline turns inside out, a spike, a notch or a sliver); two inked
+parts that overlap fill three corners, their union, and that is no fault.
+
 The glyph's own contours only: components are not decomposed. Open contours
 are measured as closed (that is how a compiler closes them). The outline is
 the UFO's: a TrueType build approximates cubic curves with quadratic ones
@@ -84,12 +94,14 @@ __all__ = [
     "AUTO",
     "AUTO_LIMIT",
     "AXES_BETWEEN",
+    "CROSSING_PRECISION",
     "DEFAULT_TOLERANCE",
     "PRECISION",
     "TAG_CONIC",
     "TAG_CUBIC",
     "TAG_ON",
     "BuriedPointChecker",
+    "Crossing",
     "GlyphMasters",
     "SurfacingPoint",
     "Loop",
@@ -107,6 +119,7 @@ __all__ = [
     "point_tags",
     "resolve_axes_between",
     "sample_locations",
+    "segment_crossings",
 ]
 
 #: Default tolerance: a point up to this far outside counts as on the edge.
@@ -299,8 +312,8 @@ def _bezier(controls: list[np.ndarray], t: float) -> np.ndarray:
     return work[0]
 
 
-def _steps(controls: list[np.ndarray], masters: np.ndarray) -> int:
-    """Segments enough for `PRECISION`, from the second differences in every master."""
+def _steps(controls: list[np.ndarray], masters: np.ndarray, precision: float = PRECISION) -> int:
+    """Segments enough for ``precision``, from the second differences in every master."""
     degree = len(controls) - 1
     if degree < 2:
         return 1
@@ -312,11 +325,13 @@ def _steps(controls: list[np.ndarray], masters: np.ndarray) -> int:
         worst = max(worst, float(np.max(np.hypot(diff[:, 0], diff[:, 1]))))
     # |B''| <= degree (degree - 1) max|second difference|; chord error <= |B''| / (8 n^2)
     bound = degree * (degree - 1) * worst
-    steps = math.ceil(math.sqrt(bound / (8 * PRECISION))) if bound > 0 else 1
+    steps = math.ceil(math.sqrt(bound / (8 * precision))) if bound > 0 else 1
     return max(1, min(_MAX_STEPS, steps))
 
 
-def _build_outline(contours: np.ndarray, tags: np.ndarray, masters: np.ndarray) -> _Outline:
+def _build_outline(
+    contours: np.ndarray, tags: np.ndarray, masters: np.ndarray, precision: float = PRECISION
+) -> _Outline:
     count = len(tags)
     unit = np.eye(count)
     rows: list[np.ndarray] = []
@@ -383,7 +398,7 @@ def _build_outline(contours: np.ndarray, tags: np.ndarray, masters: np.ndarray) 
             seg_vertices_start = len(rows)
             rows.append(curves[0][0])  # the segment's start
             for controls in curves:
-                n = _steps(list(controls), masters)
+                n = _steps(list(controls), masters, precision)
                 for j in range(1, n + 1):
                     if j == n:
                         rows.append(controls[-1])
@@ -1153,3 +1168,553 @@ def curve_loops(
             )
             found.append(Loop(contour, point, location, looping, checked, masters_looping))
     return found
+
+
+# =============================================================================
+# Segments that cross between masters (4.35)
+# =============================================================================
+#
+# Which side of an edge a vertex lies on is a product of two quantities linear
+# in the master weights, so it can change between two masters that agree on
+# it: two segments can cross where no master crosses them. The corner left
+# where an overlap was closed lies on the outline in every master, so 4.27 has
+# nothing buried to follow when it swings across another edge.
+#
+# The outline is flattened (`CROSSING_PRECISION`) into edges and runs of
+# edges ("pieces"). Every location sampled lies in a cell of the grid and is a
+# multilinear blend of the cell's corners, and so is each piece's extent along
+# a fixed direction: two pieces apart along one at every corner of a cell are
+# apart everywhere in it, and a blend of their gaps bounds the gap at each
+# sample. What is left is tested edge against edge at the samples themselves.
+
+
+#: Curves are flattened to this error for the crossing test, in units: a
+#: crossing shallower than twice this cannot be told from a touch.
+CROSSING_PRECISION = 0.25
+
+# The pruning works on runs of this many edges of a segment.
+_PIECE_EDGES = 3
+# A point this near a line, in units, is on it, so edges along one line
+# (parts sitting on the baseline) never cross.
+_SNAP = 1e-6
+# The directions the pieces' extents are taken along: x, y, the diagonals.
+_DIRECTIONS = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0]])
+# Units: a gap smaller than this counts as a touch for the bound, so that
+# rounding never prunes one.
+_GAP_MARGIN = 1e-3
+# Array elements per batch of the scan (memory).
+_BATCH = 4_000_000
+# An arc between two crossings longer than this, in edges, bounds no lens worth
+# measuring.
+_MAX_ARC = 2000
+# How far from a crossing the ink around it is probed, at most, in units.
+_PROBE_OUT = 0.25
+
+
+@dataclass(frozen=True)
+class Crossing:
+    """Two segments of a glyph's outline that cross at sampled locations, and in no master.
+
+    "In no master" is judged with the segments next to each: a crossing that
+    only moves onto the neighbouring segment between masters is the same
+    crossing, and not reported (see `segment_crossings`).
+    """
+
+    #: Each segment as ``(contour, point, end point)``: indexes from 0 in the
+    #: UFO's order, the on-curve point the segment starts at and the one it
+    #: ends at (for a contour of off-curve points only, its off-curve point
+    #: and the next).
+    segments: tuple[tuple[int, int, int], tuple[int, int, int]]
+    depth: float  # how far the crossing reaches at the worst location, in units
+    location: dict  # the worst sampled location, normalized
+    points: tuple[tuple[float, float], ...]  # where the two cross there, in units
+    crossing: int  # sampled locations where it shows
+    checked: int  # sampled locations checked
+
+
+def _segment_labels(masters: GlyphMasters) -> list[tuple[int, int, int]]:
+    """(contour, first point, end point) of every segment, numbered as `_build_outline` numbers them."""
+    labels = []
+    start = 0
+    for contour, end in enumerate(masters.contours):
+        indices = list(range(start, int(end) + 1))
+        start = int(end) + 1
+        n = len(indices)
+        if n < 2:
+            continue
+        on = [k for k, i in enumerate(indices) if masters.tags[i] == TAG_ON]
+        if not on:
+            labels.extend((contour, k, (k + 1) % n) for k in range(n))
+            continue
+        for j, k in enumerate(on):
+            labels.append((contour, k, on[(j + 1) % len(on)]))
+    return labels
+
+
+class _CrossingOutline:
+    """A glyph's outline flattened for the crossing test, as a linear map of its points."""
+
+    def __init__(self, masters: GlyphMasters):
+        outline = _build_outline(masters.contours, masters.tags, masters.points, CROSSING_PRECISION)
+        self.F = outline.F
+        self.ea, self.eb = outline.edge_a, outline.edge_b
+        self.edge_segment, self.edge_contour = outline.edge_segment, outline.edge_contour
+        self.labels = _segment_labels(masters)
+        count = len(self.labels)
+        ids = np.arange(count)
+        self.segment_contour = np.array([label[0] for label in self.labels], dtype=np.int64)
+        self.seg_start = np.searchsorted(self.edge_segment, ids)
+        self.seg_end = np.searchsorted(self.edge_segment, ids, side="right")
+        self.prev, self.next = ids.copy(), ids.copy()
+        self.adjacent = np.eye(count, dtype=bool)
+        for contour in np.unique(self.segment_contour):
+            own = np.nonzero(self.segment_contour == contour)[0]
+            for k, a in enumerate(own):
+                b = own[(k + 1) % len(own)]
+                self.adjacent[a, b] = self.adjacent[b, a] = True
+                self.next[a], self.prev[b] = b, a
+        # a contour's edges are consecutive, in order along it
+        self.contour_first, self.contour_count = {}, {}
+        for contour in np.unique(self.edge_contour):
+            own = np.nonzero(self.edge_contour == contour)[0]
+            self.contour_first[int(contour)] = int(own[0])
+            self.contour_count[int(contour)] = len(own)
+        starts = [
+            k for s in range(count) for k in range(self.seg_start[s], self.seg_end[s], _PIECE_EDGES)
+        ]
+        self.piece_start = np.array(starts, dtype=np.int64)
+        self.piece_segment = self.edge_segment[self.piece_start]
+        self.piece_end = np.minimum(
+            self.piece_start + _PIECE_EDGES, self.seg_end[self.piece_segment]
+        )
+        vertices = np.empty((len(starts), _PIECE_EDGES + 1), dtype=np.int64)
+        for p, (a, b) in enumerate(zip(self.piece_start, self.piece_end, strict=True)):
+            own = [*self.ea[a:b], self.eb[b - 1]]
+            vertices[p] = own + [own[-1]] * (_PIECE_EDGES + 1 - len(own))
+        self.piece_vertices = vertices
+
+    def extents(self, vertices: np.ndarray):
+        """Each piece's extent along `_DIRECTIONS`: lo, hi, (..., pieces, directions)."""
+        along = (vertices @ _DIRECTIONS.T)[..., self.piece_vertices, :]
+        return along.min(-2), along.max(-2)
+
+    def segment_edges(self, segments) -> np.ndarray:
+        return np.concatenate(
+            [np.arange(self.seg_start[s], self.seg_end[s]) for s in segments] or [np.zeros(0, int)]
+        ).astype(np.int64)
+
+    def window(self, segment: int) -> set[int]:
+        """The segment and the ones next to it in its contour."""
+        return {int(self.prev[segment]), int(segment), int(self.next[segment])}
+
+
+def _orient(p, q, r):
+    """Twice the signed area of p, q, r; 0 when r is within `_SNAP` of the line pq."""
+    dx, dy = q[..., 0] - p[..., 0], q[..., 1] - p[..., 1]
+    area = dx * (r[..., 1] - p[..., 1]) - dy * (r[..., 0] - p[..., 0])
+    return np.where(np.abs(area) <= _SNAP * (np.abs(dx) + np.abs(dy)), 0.0, area)
+
+
+def _edge_pairs(outline: _CrossingOutline, pi: np.ndarray, pj: np.ndarray):
+    """Every edge of piece ``pi[k]`` against every edge of ``pj[k]``: (item, e, f)."""
+    ni = outline.piece_end[pi] - outline.piece_start[pi]
+    nj = outline.piece_end[pj] - outline.piece_start[pj]
+    sizes = ni * nj
+    item = np.repeat(np.arange(len(pi)), sizes)
+    k = np.arange(int(sizes.sum())) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+    e = outline.piece_start[pi][item] + k // nj[item]
+    f = outline.piece_start[pj][item] + k % nj[item]
+    return item, e, f
+
+
+def _edges_cross(a, b, c, d):
+    """Which edges a-b cross c-d, and where along each (0..1). A point on the
+    other edge's line counts as on its left, so a crossing through a vertex is
+    counted once and edges along one line never cross."""
+    o1, o2, o3, o4 = _orient(a, b, c), _orient(a, b, d), _orient(c, d, a), _orient(c, d, b)
+    hit = ((o1 >= 0) != (o2 >= 0)) & ((o3 >= 0) != (o4 >= 0))
+    u = o3[hit] / (o3[hit] - o4[hit])
+    v = o1[hit] / (o1[hit] - o2[hit])
+    return hit, u, v
+
+
+def _crossings_at(outline, vertices, pi, pj, rows=None):
+    """Crossings of pieces ``pi`` x ``pj`` at locations ``vertices`` (L, V, 2),
+    each pair at every location (or at ``rows``): (row, e, f, u, v)."""
+    if rows is None:
+        lo, hi = outline.extents(vertices)
+        near = np.all((lo[:, pi] <= hi[:, pj]) & (lo[:, pj] <= hi[:, pi]), -1)
+        rows, q = np.nonzero(near)
+        pi, pj = pi[q], pj[q]
+    item, e, f = _edge_pairs(outline, pi, pj)
+    r = rows[item]
+    hit, u, v = _edges_cross(
+        vertices[r, outline.ea[e]],
+        vertices[r, outline.eb[e]],
+        vertices[r, outline.ea[f]],
+        vertices[r, outline.eb[f]],
+    )
+    return r[hit], e[hit], f[hit], u, v
+
+
+class _Samples:
+    """The sampled locations of a `Sampling`, numbered across its groups."""
+
+    def __init__(self, sampling: Sampling, corner_vertices: np.ndarray):
+        self.sampling = sampling
+        self.groups = sampling.groups()
+        self.offsets = np.cumsum([0] + [len(g[0]) for g in self.groups])
+        self.count = int(self.offsets[-1])
+        self.corner_vertices = corner_vertices
+
+    def vertices(self, ids: np.ndarray) -> np.ndarray:
+        out = np.empty((len(ids), *self.corner_vertices.shape[1:]))
+        group = np.searchsorted(self.offsets, ids, side="right") - 1
+        for g in np.unique(group):
+            mine = np.nonzero(group == g)[0]
+            _lower, _frac, linear, weight = self.groups[g]
+            rows = ids[mine] - self.offsets[g]
+            out[mine] = np.einsum("lc,lcvk->lvk", weight[rows], self.corner_vertices[linear[rows]])
+        return out
+
+    def location(self, sample: int) -> dict:
+        g = int(np.searchsorted(self.offsets, sample, side="right") - 1)
+        lower, frac, _linear, _weight = self.groups[g]
+        row = sample - self.offsets[g]
+        return self.sampling.location(lower[row], frac[row])
+
+
+def _scan(outline: _CrossingOutline, masters: GlyphMasters, samples: _Samples, pi, pj):
+    """Crossings in the masters (all candidate pairs), and at the samples of
+    the pairs no master crosses: (master hits, sample hits), each (row, e, f, u, v)."""
+    master_vertices = np.matmul(outline.F, masters.points)
+    found = _crossings_at(outline, master_vertices, pi, pj)
+    in_masters = found
+    if len(found[1]):
+        known = np.zeros(outline.adjacent.shape, dtype=bool)
+        s, t = outline.edge_segment[found[1]], outline.edge_segment[found[2]]
+        known[s, t] = known[t, s] = True
+        keep = ~known[outline.piece_segment[pi], outline.piece_segment[pj]]
+        pi, pj = pi[keep], pj[keep]
+    hits: list[tuple] = []
+    if not len(pi):
+        return in_masters, hits
+    cv = samples.corner_vertices
+    C = len(cv)
+    lo, hi = outline.extents(cv)
+    # gap along each direction, either way round: below 0 the two are apart
+    gaps = np.concatenate([hi[:, pi] - lo[:, pj], hi[:, pj] - lo[:, pi]], -1).astype(np.float32)
+    apart = np.packbits(gaps < -_GAP_MARGIN, axis=-1, bitorder="little")[..., 0]
+    for g, (_lower, frac, linear, weight) in enumerate(samples.groups):
+        n = len(linear)
+        cell_key = linear[:, 0]
+        order = np.lexsort((*frac.T[::-1], cell_key))
+        cells = np.unique(cell_key)
+        per_cell = n // len(cells)
+        rows_of = order.reshape(len(cells), per_cell)  # each cell's samples, in one order
+        corners = linear[rows_of[:, 0]]
+        lattice = weight[rows_of[0]]  # (samples per cell, corners): the same in every cell
+        lattice32 = lattice.astype(np.float32)
+        cell_apart = np.bitwise_and.reduce(apart[corners], axis=1)
+        uc, uq = np.nonzero(cell_apart == 0)
+        step = max(1, _BATCH // (8 * (per_cell + corners.shape[1])))
+        for begin in range(0, len(uc), step):
+            cu, qu = uc[begin : begin + step], uq[begin : begin + step]
+            bound = np.matmul(lattice32, gaps[corners[cu], qu[:, None]])  # (u, samples, 8)
+            ui, si = np.nonzero((bound >= -_GAP_MARGIN).all(-1))
+            if not len(ui):
+                continue
+            cell_of = cu[ui]
+            used_cells, cell_local = np.unique(cell_of, return_inverse=True)
+            a, b = pi[qu[ui]], pj[qu[ui]]
+            vertex_ids = np.unique(outline.piece_vertices[np.concatenate([a, b])])
+            local = np.full(cv.shape[1], -1)
+            local[vertex_ids] = np.arange(len(vertex_ids))
+            corner_xy = cv[:, vertex_ids].reshape(C, -1)[corners[used_cells]]
+            xy = np.matmul(lattice, corner_xy).reshape(len(used_cells), per_cell, -1, 2)
+            item, e, f = _edge_pairs(outline, a, b)
+            where = (cell_local[item], si[item])
+            hit, u, v = _edges_cross(
+                xy[(*where, local[outline.ea[e]])],
+                xy[(*where, local[outline.eb[e]])],
+                xy[(*where, local[outline.ea[f]])],
+                xy[(*where, local[outline.eb[f]])],
+            )
+            sample = samples.offsets[g] + rows_of[cell_of[item[hit]], si[item[hit]]]
+            hits.append((sample, e[hit], f[hit], u, v))
+    return in_masters, hits
+
+
+def _arc(outline: _CrossingOutline, vertices: np.ndarray, contour: int, p: float, q: float):
+    """The outline along ``contour`` between positions p and q (edge index +
+    fraction), the shorter way round: (points, segments it runs through)."""
+    first, n = outline.contour_first[contour], outline.contour_count[contour]
+
+    def point(pos):
+        k = int(math.floor(pos)) % n
+        a, b = vertices[outline.ea[first + k]], vertices[outline.eb[first + k]]
+        return a + (pos - math.floor(pos)) * (b - a)
+
+    forward = (q - p) % n
+    lo, length = (p, forward) if forward <= n - forward else (q, n - forward)
+    inner = first + (np.arange(int(math.floor(lo)) + 1, int(math.floor(lo + length)) + 1) % n)
+    edges = np.concatenate([[first + int(math.floor(lo)) % n], inner])
+    points = np.vstack([point(lo), vertices[outline.ea[inner]], point(lo + length)])
+    return points, set(np.unique(outline.edge_segment[edges]).tolist())
+
+
+def _distances(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Distance from each point to the nearest of the edges a-b; inf with no edges."""
+    if not len(a):
+        return np.full(len(points), np.inf)
+    d = b - a
+    w = points[:, None, :] - a[None]
+    length2 = (d * d).sum(-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(length2 > 0, (w * d).sum(-1) / length2, 0.0)
+    e = w - np.clip(t, 0.0, 1.0)[..., None] * d
+    return np.sqrt((e * e).sum(-1).min(1))
+
+
+def _lens(outline: _CrossingOutline, vertices: np.ndarray, found, x: int):
+    """The shallowest lens crossing ``x`` bounds: a region two arcs of the
+    outline close between ``x`` and a neighbouring crossing. (depth, arcs), or
+    None. Its depth is how far either arc reaches past the other branch (the
+    arcs' segments and the ones next to them)."""
+    e, f, u, v = found
+
+    def position(edge, along):
+        contour = int(outline.edge_contour[edge])
+        return contour, (edge - outline.contour_first[contour]) + float(along)
+
+    ends = [[position(e[k], u[k]), position(f[k], v[k])] for k in range(len(e))]
+    events: dict[int, list] = {}
+    for k, pair in enumerate(ends):
+        for end, (contour, pos) in enumerate(pair):
+            events.setdefault(contour, []).append((pos, k, end))
+    for contour in events:
+        events[contour].sort()
+    neighbours = set()
+    for end, (contour, _pos) in enumerate(ends[x]):
+        row = events[contour]
+        i = next(i for i, ev in enumerate(row) if ev[1] == x and ev[2] == end)
+        for ev in (row[i - 1], row[(i + 1) % len(row)]):
+            if ev[1] != x:
+                neighbours.add(ev[1])
+    best = None
+    for y in sorted(neighbours):
+        options = []
+        for first, second in ((0, 1), (1, 0)):
+            (c1, p1), (c2, p2) = ends[x]
+            (d1, q1), (d2, q2) = ends[y][first], ends[y][second]
+            if c1 != d1 or c2 != d2:
+                continue
+            n1, n2 = outline.contour_count[c1], outline.contour_count[c2]
+            length = min((q1 - p1) % n1, (p1 - q1) % n1) + min((q2 - p2) % n2, (p2 - q2) % n2)
+            options.append((length, c1, p1, q1, c2, p2, q2))
+        if not options:
+            continue
+        _length, c1, p1, q1, c2, p2, q2 = min(options)
+        arc1, segments1 = _arc(outline, vertices, c1, p1, q1)
+        arc2, segments2 = _arc(outline, vertices, c2, p2, q2)
+        if len(arc1) > _MAX_ARC or len(arc2) > _MAX_ARC:
+            continue
+        reach = 0.0
+        for arc, mine, other in ((arc1, segments1, segments2), (arc2, segments2, segments1)):
+            branch = set().union(*(outline.window(s) for s in other)) - mine
+            edges = outline.segment_edges(sorted(branch))
+            distance = _distances(arc, vertices[outline.ea[edges]], vertices[outline.eb[edges]])
+            reach = max(reach, float(np.max(np.where(np.isfinite(distance), distance, 0.0))))
+        if best is None or reach < best[0]:
+            best = (reach, (arc1, arc2))
+    return best
+
+
+def _end_reach(outline: _CrossingOutline, vertices: np.ndarray, s: int, t: int) -> float:
+    """How far the nearest end of either segment is from the other: moving it
+    that far undoes the crossing, however large the region it closes."""
+
+    def edges(segment):
+        own = outline.segment_edges([segment])
+        return vertices[outline.ea[own]], vertices[outline.eb[own]]
+
+    (sa, sb), (ta, tb) = edges(s), edges(t)
+    return float(
+        min(
+            _distances(np.array([sa[0], sb[-1]]), ta, tb).min(),
+            _distances(np.array([ta[0], tb[-1]]), sa, sb).min(),
+        )
+    )
+
+
+def _pinches(
+    outline: _CrossingOutline, vertices: np.ndarray, e: int, f: int, u: float, v: float
+) -> bool:
+    """Whether the ink pinches at the crossing of edges e and f: filled in two
+    opposite corners around it and empty in the other two (nonzero winding
+    over the glyph's own contours), so the outline turns inside out there.
+    Two inked parts that overlap fill three corners: their union, nothing wrong."""
+    a, b = vertices[outline.ea[e]], vertices[outline.eb[e]]
+    c, d = vertices[outline.ea[f]], vertices[outline.eb[f]]
+    le, lf = float(np.hypot(*(b - a))), float(np.hypot(*(d - c)))
+    # probes stay on both edges, short of their ends
+    reach = 0.25 * min(u * le, (1 - u) * le, v * lf, (1 - v) * lf, 4 * _PROBE_OUT)
+    if reach <= 0:
+        return False
+    x = a + u * (b - a)
+    de, df = (b - a) / le, (d - c) / lf
+    probes = np.array(
+        [x + reach * (de + df), x - reach * (de + df), x + reach * (de - df), x - reach * (de - df)]
+    )
+    filled = _winding_at(probes, vertices[outline.ea], vertices[outline.eb]) != 0
+    return bool(filled[0] == filled[1] and filled[2] == filled[3] and filled[0] != filled[2])
+
+
+def _winding_at(q: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Nonzero winding of points ``q`` (n, 2) against the edges ``a→b`` (E, 2)."""
+    qx, qy = q[:, None, 0], q[:, None, 1]
+    cross = (b[:, 0] - a[:, 0]) * (qy - a[:, 1]) - (qx - a[:, 0]) * (b[:, 1] - a[:, 1])
+    up = (a[:, 1] <= qy) & (b[:, 1] > qy) & (cross > 0)
+    down = (a[:, 1] > qy) & (b[:, 1] <= qy) & (cross < 0)
+    return up.sum(1) - down.sum(1)
+
+
+def segment_crossings(
+    masters: GlyphMasters,
+    sampling: Sampling | None = None,
+    tolerance: float = DEFAULT_TOLERANCE,
+) -> list[Crossing]:
+    """Pairs of segments of the glyph's own outline that cross at a sampled
+    location and in no master, worst first.
+
+    Sampled as `sample_locations` samples (``sampling``, built with the
+    ``axes_between`` wanted). Segments next to each other in a contour are
+    never compared. A crossing counts as new when the two segments and the
+    ones next to each cross more often there than in any master: so a
+    crossing every master has that moves onto the next segment on the way is
+    not reported, nor is one some master has. Its **depth** is how far it
+    reaches: the region it closes with a neighbouring crossing (a lens), as
+    far as either side of it goes past the other branch of the outline, and
+    no more than the nearest end of either segment is from the other (moving
+    that end back undoes it). A crossing deeper than ``tolerance`` (and twice
+    `CROSSING_PRECISION`) is reported where it shows: where the lens has ink
+    on one side of its outline and none on the other. Two inked parts that
+    overlap a little more than in the masters change nothing that shows.
+    """
+    sampling = Sampling(masters) if sampling is None else sampling
+    outline = _CrossingOutline(masters)
+    if not len(outline.piece_start) or not len(masters.points):
+        return []
+    C = int(np.prod(sampling.shape)) if sampling.shape else 1
+    corner_vertices = np.matmul(outline.F, sampling.positions(masters.points).reshape(C, -1, 2))
+    samples = _Samples(sampling, corner_vertices)
+    # candidate pieces: from segments not next to each other, near somewhere
+    master_vertices = np.matmul(outline.F, masters.points)
+    lo_c, hi_c = outline.extents(corner_vertices)
+    lo_m, hi_m = outline.extents(master_vertices)
+    lo = np.minimum(lo_c.min(0), lo_m.min(0))
+    hi = np.maximum(hi_c.max(0), hi_m.max(0))
+    near = np.all((lo[:, None] <= hi[None]) & (lo[None] <= hi[:, None]), -1)
+    near &= ~outline.adjacent[outline.piece_segment][:, outline.piece_segment]
+    pi, pj = np.nonzero(np.triu(near, 1))
+    if not len(pi):
+        return []
+    in_masters, hits = _scan(outline, masters, samples, pi, pj)
+    if not hits:
+        return []
+    suspects = np.concatenate([h[0] for h in hits])
+    suspect_e = np.concatenate([h[1] for h in hits])
+    suspect_f = np.concatenate([h[2] for h in hits])
+
+    def pairs(e, f):
+        s, t = outline.edge_segment[e], outline.edge_segment[f]
+        return np.minimum(s, t), np.maximum(s, t)
+
+    # every crossing at the suspect samples, pairs some master crosses included
+    ids = np.unique(suspects)
+    vertices = samples.vertices(ids)
+    found = _crossings_at(outline, vertices, pi, pj)
+    row_of = {int(sample): k for k, sample in enumerate(ids)}
+    counts: dict[tuple, int] = {}
+    for r, s, t in zip(
+        found[0].tolist(), *(x.tolist() for x in pairs(found[1], found[2])), strict=True
+    ):
+        counts[r, s, t] = counts.get((r, s, t), 0) + 1
+    master_counts: dict[tuple, int] = {}
+    for r, s, t in zip(
+        in_masters[0].tolist(),
+        *(x.tolist() for x in pairs(in_masters[1], in_masters[2])),
+        strict=True,
+    ):
+        master_counts[r, s, t] = master_counts.get((r, s, t), 0) + 1
+    master_rows = range(len(masters.points))
+
+    def window(s, t):
+        return {
+            (min(x, y), max(x, y))
+            for x in outline.window(s)
+            for y in outline.window(t)
+            if not outline.adjacent[x, y]
+        }
+
+    most_in_a_master: dict[tuple, int] = {}
+    new_at: dict[int, set] = {}
+    for sample, s, t in set(
+        zip(suspects.tolist(), *(x.tolist() for x in pairs(suspect_e, suspect_f)), strict=True)
+    ):
+        r = row_of[sample]
+        around = window(s, t)
+        if (s, t) not in most_in_a_master:
+            most_in_a_master[s, t] = max(
+                (sum(master_counts.get((m, x, y), 0) for x, y in around) for m in master_rows),
+                default=0,
+            )
+        if sum(counts.get((r, x, y), 0) for x, y in around) > most_in_a_master[s, t]:
+            new_at.setdefault(r, set()).add((s, t))
+
+    threshold = max(float(tolerance), 2 * CROSSING_PRECISION)
+    worst: dict[tuple, list] = {}  # (s, t) -> [depth, row, points, count]
+    found_s, found_t = pairs(found[1], found[2])
+    for r, new_pairs in sorted(new_at.items()):
+        here = found[0] == r
+        local = tuple(x[here] for x in found[1:])
+        local_s, local_t = found_s[here], found_t[here]
+        xy = vertices[r]
+        for s, t in sorted(new_pairs):
+            mine = np.nonzero((local_s == s) & (local_t == t))[0]
+            pinching = [
+                int(k)
+                for k in mine
+                if _pinches(
+                    outline, xy, int(local[0][k]), int(local[1][k]), local[2][k], local[3][k]
+                )
+            ]
+            if not pinching:
+                continue  # two inked parts overlapping: their union shows nothing wrong
+            lenses = [lens for k in pinching if (lens := _lens(outline, xy, local, k)) is not None]
+            if not lenses:
+                continue  # no region closes: nothing to measure
+            depth = min(min(lens[0] for lens in lenses), _end_reach(outline, xy, s, t))
+            if depth <= threshold:
+                continue
+            e, u = local[0][mine], local[2][mine]
+            a, b = xy[outline.ea[e]], xy[outline.eb[e]]
+            points = tuple((float(x), float(y)) for x, y in a + u[:, None] * (b - a))
+            entry = worst.setdefault((s, t), [-1.0, r, points, 0])
+            entry[3] += 1
+            if depth > entry[0]:
+                entry[:3] = [depth, r, points]
+
+    out = [
+        Crossing(
+            segments=(outline.labels[s], outline.labels[t]),
+            depth=float(depth),
+            location=samples.location(int(ids[r])),
+            points=points,
+            crossing=count,
+            checked=samples.count,
+        )
+        for (s, t), (depth, r, points, count) in worst.items()
+    ]
+    out.sort(key=lambda c: (-round(c.depth, 6), c.segments))
+    return out

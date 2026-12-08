@@ -8,6 +8,10 @@ Codes (category 4):
 - 4.27: an on-curve point the masters hide inside the ink comes out of it
   between them, and the instance there has a notch or a spike
 - 4.28: a point some masters hide inside the ink and others leave outside
+- 4.32: the vector from a point to the next turns over between masters
+- 4.33: a cubic curve loops between masters
+- 4.35: two segments cross between masters and in no master, and the
+  instance there has a spike, a notch or a sliver
 
 The rule and its definitions are in `designspace_lint.topology`. The masters,
 their normalized locations and the model are varLib's: the designspace's
@@ -34,6 +38,7 @@ BURIED_POINT_SURFACES = 27
 BURIED_POINT_WANDERS = 28
 SEGMENT_TURNS_OVER = 32
 CURVE_LOOPS = 33
+SEGMENTS_CROSS = 35
 
 # How many points a finding's text lists; raw_data has them all.
 _LISTED = 5
@@ -226,7 +231,12 @@ class TopologyChecker(GlyphsChecker):
             )
         turnovers = topology.segment_turnovers(glyph_masters, prepared["sampling"])
         loops = topology.curve_loops(glyph_masters, prepared["sampling"])
-        if not (surfacing or wandering or turnovers or loops):
+        crossings = topology.segment_crossings(glyph_masters, prepared["sampling"], tolerance)
+        if crossings:
+            crossings = _without_traces(
+                glyph_masters, crossings, checker, turnovers, loops, tolerance
+            )
+        if not (surfacing or wandering or turnovers or loops or crossings):
             return
 
         found = correspondence.problems(glyph_name)
@@ -249,6 +259,89 @@ class TopologyChecker(GlyphsChecker):
             result = self._loop_result(glyph_name, loops, user_of, labels, found)
             result.raw_data["axesBetween"] = used
             yield result
+        if crossings:
+            result = self._crossing_result(glyph_name, crossings, tolerance, user_of, found)
+            result.raw_data["axesBetween"] = used
+            yield result
+
+    def _crossing_result(self, glyph_name, kept, tolerance, user_of, found) -> CheckResult:
+        crossings = [crossing for crossing, _buried in kept]
+        buried_of = {id(crossing): buried for crossing, buried in kept}
+
+        def what(segment):
+            contour, point, end = segment
+            return f"the segment from point {point} to {end} of contour {contour}"
+
+        worst = crossings[0]
+        where = _where(user_of(worst.location))
+        if len(crossings) == 1:
+            first, second = worst.segments
+            description = (
+                f"{what(first)} crosses {what(second)} between masters, "
+                f"{worst.depth:.1f} units deep"
+            )
+        else:
+            description = (
+                f"{len(crossings)} pairs of segments cross between masters, "
+                f"up to {worst.depth:.1f} units deep"
+            )
+        lines = [
+            f"{what(c.segments[0])} and {what(c.segments[1])}: {c.depth:.1f} units at "
+            f"{_where(user_of(c.location))} (at {c.crossing} of {c.checked} locations checked)"
+            for c in crossings[:_LISTED]
+        ]
+        if len(crossings) > _LISTED:
+            lines.append(f"{len(crossings) - _LISTED} more")
+        raw = {
+            "glyphName": glyph_name,
+            "location": user_of(worst.location),
+            "normalizedLocation": dict(worst.location),
+            "tolerance": tolerance,
+            "crossings": [
+                {
+                    "segments": [
+                        {"contour": contour, "point": point, "endPoint": end}
+                        for contour, point, end in c.segments
+                    ],
+                    "depth": round(c.depth, 2),
+                    "location": user_of(c.location),
+                    "normalizedLocation": dict(c.location),
+                    "points": [[round(x, 2), round(y, 2)] for x, y in c.points],
+                    "crossing": c.crossing,
+                    "checked": c.checked,
+                }
+                | (
+                    {
+                        "buriedPoints": [
+                            {"contour": contour, "point": point, "depth": round(depth, 2)}
+                            for contour, point, depth in buried_of[id(c)]
+                        ]
+                    }
+                    if buried_of[id(c)]
+                    else {}
+                )
+                for c in crossings
+            ],
+        }
+        if found:
+            raw["correspondence"] = found
+        return self._make_result(
+            code=SEGMENTS_CROSS,
+            description=description,
+            glyph_name=glyph_name,
+            location=where,
+            details=(
+                "No master has these segments cross; between masters they do, and the "
+                "outline there has a spike, a notch or a sliver that no master shows, which "
+                "the variable font draws. Usually a corner left on the outline, where an "
+                "overlap was closed, swings across another edge. "
+                + "; ".join(lines)
+                + ". A sparse master at the worst location, or the corner moved back in the "
+                "masters around it, fixes it." + self._correspondence_note(found)
+            ),
+            severity=SEVERITY_DESIGN,
+            raw_data=raw,
+        )
 
     def _turnover_result(self, glyph_name, turnovers, user_of, found) -> CheckResult:
         def what(t):
@@ -516,6 +609,88 @@ class TopologyChecker(GlyphsChecker):
             severity=SEVERITY_DESIGN,
             raw_data=raw,
         )
+
+
+def _without_traces(masters, crossings, checker, turnovers, loops, tolerance=1.0):
+    """The crossings that are not the trace of another finding at their worst
+    location, each with the 4.27 points among its segments' ends that come out
+    there: [(crossing, [(contour, point, depth)])].
+
+    A buried point that comes out drags its segments across the edge it comes
+    out through (4.27); a vector that turns over, or a curve that loops,
+    draws its segments, or its neighbours, across each other (4.32, 4.33).
+    That finding says as much, and fixing it undoes the crossing. A 4.27
+    point that comes out less far than the crossing reaches (it measures to
+    the nearest edge, which another part of the outline can be) leaves the
+    crossing reported, naming the point.
+    """
+    import numpy as np
+
+    from .. import topology
+
+    order: dict[int, list[tuple[int, int]]] = {}  # contour -> segments as (point, end)
+    for contour, point, end in topology._segment_labels(masters):
+        order.setdefault(contour, []).append((point, end))
+
+    def around(segment):
+        contour, point, end = segment
+        own = order.get(contour, [])
+        if (point, end) not in own:
+            return {segment}
+        k = own.index((point, end))
+        return {(contour, *own[(k + d) % len(own)]) for d in (-1, 0, 1)}
+
+    def holds(segment, first, second):
+        """Whether the pair of consecutive points first -> second lies in the segment."""
+        contour, point, end = segment
+        start = 0 if contour == 0 else int(masters.contours[contour - 1]) + 1
+        n = int(masters.contours[contour]) - start + 1
+        return (first - point) % n < (end - point) % n or end == point
+
+    keep = []
+    for crossing in crossings:
+        location = crossing.location
+        near = set().union(*(around(s) for s in crossing.segments))
+        ends = {(c, p) for c, point, end in crossing.segments for p in (point, end)}
+        trace = False
+        buried = []
+        if checker.candidates:
+            buried = sorted(
+                (c, p, depth) for c, p, depth, _xy in checker.at(location) if (c, p) in ends
+            )
+            trace = any(depth >= crossing.depth - tolerance for _c, _p, depth in buried)
+        for turn in turnovers:
+            if trace:
+                break
+            if not any(
+                s[0] == turn.contour and holds(s, turn.point, turn.next_point) for s in near
+            ):
+                continue
+            here = np.subtract(
+                topology.point_at(masters, location, turn.contour, turn.next_point),
+                topology.point_at(masters, location, turn.contour, turn.point),
+            )
+            default = np.subtract(
+                topology.point_at(masters, {}, turn.contour, turn.next_point),
+                topology.point_at(masters, {}, turn.contour, turn.point),
+            )
+            trace = float(np.dot(here, default)) < 0
+        for loop in loops:
+            if trace:
+                break
+            segment = next((s for s in near if s[:2] == (loop.contour, loop.point)), None)
+            if segment is None:
+                continue
+            start = 0 if loop.contour == 0 else int(masters.contours[loop.contour - 1]) + 1
+            n = int(masters.contours[loop.contour]) - start + 1
+            curve = [
+                np.array(topology.point_at(masters, location, loop.contour, (loop.point + k) % n))
+                for k in range(4)
+            ]
+            trace = float(topology._loop_span(*curve)) > 0
+        if not trace:
+            keep.append((crossing, buried))
+    return keep
 
 
 class _Correspondence:
