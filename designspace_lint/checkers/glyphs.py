@@ -16,6 +16,8 @@ Checks (codes match designspaceProblems):
 - 4.9: Incompatible constructions for glyph
 - 4.10: Different unicodes in glyph
 - 4.19: Same components in a different order
+- 4.34: A segment is a line in some masters and a curve in others
+  (checkers/line_curve.py)
 - 4.22, 4.23: one codepoint on several glyphs, several on one glyph, within a
   master (checkers/unicodes.py)
 
@@ -46,6 +48,7 @@ from ..model import (
 )
 from .base import BaseChecker
 from .components import component_findings
+from .line_curve import line_curve_segments
 from .unicodes import designspace_skip_export, unicode_findings
 
 logger = logging.getLogger(__name__)
@@ -70,7 +73,10 @@ GLYPH_STATIC = 13  # drawn only in the default master, so it never varies
 # 14-18 are the --interpolatable checks (checkers/interpolation.py).
 COMPONENT_ORDER = 19  # same components, drawn in a different order
 # 20-21 are the --construction checks (checkers/construction.py), 22-23 the
-# unicode checks within one master (checkers/unicodes.py).
+# unicode checks within one master (checkers/unicodes.py), 24-26 components
+# and open contours (checkers/components.py), 27, 28, 32 and 33 the
+# --topology checks, 29-31 contour direction (checkers/direction.py).
+LINE_CURVE_MISMATCH = 34  # a segment is a line in some masters, a curve in others
 
 # Minimum area threshold to consider direction meaningful
 MIN_AREA_THRESHOLD = 1000
@@ -653,6 +659,44 @@ class GlyphsChecker(BaseChecker):
             },
         )
 
+    def _line_curve_result(self, glyph_name, reference, segments) -> CheckResult:
+        """4.34 for a glyph whose masters differ only in lines drawn as curves."""
+        lines = list(dict.fromkeys(name for seg in segments for name in seg["lineIn"]))
+        shown = ", ".join(name.replace(".ufo", "") for name in lines[:2])
+        location = f"line in {shown}" if len(lines) <= 2 else f"line in {len(lines)} sources"
+        if len(segments) == 1:
+            (seg,) = segments
+            what = (
+                f"contour {seg['contour']}, the segment ending at point {seg['point']}, is a "
+                f"line in {_names(seg['lineIn'])} and a curve in {_names(seg['curveIn'])}"
+            )
+            description = (
+                f"contour {seg['contour']}, point {seg['point']}: a line in "
+                f"{len(seg['lineIn'])} source(s), a curve in {len(seg['curveIn'])}: the masters "
+                f"do not interpolate"
+            )
+        else:
+            what = f"{len(segments)} segments are lines in some masters and curves in others"
+            description = f"{what}: the masters do not interpolate"
+        return self._make_result(
+            code=LINE_CURVE_MISMATCH,
+            description=description,
+            glyph_name=glyph_name,
+            location=location,
+            is_structural=False,
+            severity=SEVERITY_STRUCTURAL,
+            details=(
+                f"In glyph '{glyph_name}', {what}; nothing else differs. A line has no "
+                f"off-curve points and a curve has some, so the masters do not match: a "
+                f"variable TrueType build stops (cu2qu: 'incompatible glyphs') and so does a "
+                f"CFF2 build (the point types differ). Drawn as a curve with its off-curve "
+                f"points on the line, at 1/3 and 2/3 of the way (k points at i/(k+1)), the "
+                f"line keeps its shape and the masters interpolate."
+            ),
+            problem_type=GlyphProblemType.CURVE_TYPE_MISMATCH,
+            raw_data={"glyphName": glyph_name, "reference": reference, "segments": segments},
+        )
+
     @staticmethod
     def _unopened_note(sub_doc, pairs) -> str:
         """Say so when the span was measured without some of the masters.
@@ -1010,10 +1054,23 @@ class GlyphsChecker(BaseChecker):
             results.append(self._component_order_result(glyph_name, component_orders))
 
         # 4.9: Incompatible glyph + detailed checks (4.3, 4.4, 4.5). When the
-        # order of the components is all that differs, 4.19 has said it.
+        # order of the components is all that differs, 4.19 has said it; when
+        # lines against curves are all, 4.34 says it, naming the segments.
         order_only = order_differs and len(unordered_patterns) == 1
-        hints = self._realign_hints(outlines, reference) if len(patterns) > 1 else {}
-        if len(patterns) > 1 and not order_only:
+        line_curve = None
+        if len(patterns) > 1 and not order_only and reference is not None:
+            line_curve = line_curve_segments(
+                {name: outline.contours for name, outline in outlines.items()},
+                {
+                    name: tuple(base for base, _t in outline.components)
+                    for name, outline in outlines.items()
+                },
+                reference,
+            )
+            if line_curve is not None:
+                results.append(self._line_curve_result(glyph_name, reference, line_curve))
+        if len(patterns) > 1 and not order_only and line_curve is None:
+            hints = self._realign_hints(outlines, reference)
             # Build groups with pattern labels (pattern1, pattern2, etc.)
             pattern_groups = {
                 f"pattern{i + 1}": sources
@@ -1354,6 +1411,14 @@ class GlyphsChecker(BaseChecker):
         elif area < 0:
             return -1
         return 0
+
+
+def _names(labels: list[str]) -> str:
+    """Up to three master labels, then a count."""
+    names = [label.replace(".ufo", "") for label in labels]
+    if len(names) <= 3:
+        return ", ".join(names)
+    return f"{', '.join(names[:2])} and {len(names) - 2} more"
 
 
 def _width(value) -> str:

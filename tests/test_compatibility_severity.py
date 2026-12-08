@@ -14,6 +14,9 @@ TrueType and CFF2):
 - 4.1, 4.19: TrueType skips the glyph's variations; CFF2 decomposes the
   components and silently morphs one base into another.
 - 4.9 is the umbrella for the same differences.
+- 4.34, a line in one master and a curve in the other, and nothing else:
+  TrueType stops in cu2qu, CFF2 on the point type
+  (VarLibCFFPointTypeMergeError); with a qcurve both stop the same way.
 - 4.8: both builds succeed and the glyph varies, through a twisted shape
   halfway. Worth a look, not an error.
 """
@@ -24,6 +27,7 @@ from designspace_lint.checkers.glyphs import (
     DIFFERENT_OFF_CURVES,
     DIFFERENT_ON_CURVES,
     INCOMPATIBLE_GLYPH,
+    LINE_CURVE_MISMATCH,
     WRONG_CONTOUR_DIRECTION,
     WRONG_CURVE_TYPE,
     GlyphsChecker,
@@ -73,8 +77,28 @@ def test_a_line_drawn_as_a_curve_is_an_error():
         FakePoint(200, 0, "curve"),
     ]
     found = _severities(FakeGlyph("a", contours=[line]), FakeGlyph("a", contours=[curve]))
+    assert found[LINE_CURVE_MISMATCH] == SEVERITY_STRUCTURAL
+    # 4.34 names the segment; the umbrella findings would only repeat it.
+    assert not {DIFFERENT_OFF_CURVES, WRONG_CURVE_TYPE, INCOMPATIBLE_GLYPH} & set(found)
+
+
+def test_a_cubic_against_a_quadratic_curve_is_an_error():
+    def corner(kind, *handles):
+        return [
+            FakePoint(0, 0),
+            FakePoint(0, 400),
+            FakePoint(400, 400),
+            *(FakePoint(x, y, "offcurve") for x, y in handles),
+            FakePoint(200, 0, kind),
+        ]
+
+    found = _severities(
+        FakeGlyph("a", contours=[corner("curve", (400, 200), (300, 0))]),
+        FakeGlyph("a", contours=[corner("qcurve", (400, 0))]),
+    )
     assert found[DIFFERENT_OFF_CURVES] == SEVERITY_STRUCTURAL
     assert found[WRONG_CURVE_TYPE] == SEVERITY_STRUCTURAL
+    assert found[INCOMPATIBLE_GLYPH] == SEVERITY_STRUCTURAL
 
 
 def test_a_different_component_is_an_error():

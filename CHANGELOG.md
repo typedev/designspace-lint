@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **4.34 LINE_CURVE_MISMATCH**, error, group `compatibility`: a segment that
+  is a line in some masters and a curve in others, when that is all that
+  differs. Asked for by Font-Rover, which draws the line as a curve. Until
+  now such a glyph gave three findings (4.4, 4.5, 4.9), and none named the
+  segment. Built with ufo2ft 3.9 (a square whose right side is a line in one
+  master and a curve in the other), both builds stop: TrueType in cu2qu
+  ("fonts contains incompatible glyphs") and CFF2 on the point type
+  (VarLibCFFPointTypeMergeError), with a cubic or a quadratic curve alike.
+  With the line drawn as a curve whose off-curve points lie on it, at i/(k+1)
+  of the way for k points (1/3 and 2/3 for a cubic), both build, keep the
+  default master's outline and interpolate the segment.
+  - One finding per glyph; `raw_data["segments"]` lists each segment:
+    `contour`, `segment` (the number of the on-curve point that ends it,
+    counted over on-curve points from the contour's first on-curve point, so
+    the same in every master), `point` (that point's index in the reference,
+    the UFO's order), `lineIn` / `curveIn` (master labels), `curveType`
+    ("curve" or "qcurve") and `offCurves`. `reference` is the slice's default
+    master, as for 4.5/4.8/4.9.
+  - Made only when the glyph has the same components and contours in every
+    master, the same on-curve points in each contour, and every difference
+    is a line against a curve of one type and one off-curve count. A cubic
+    against a quadratic curve, curves with different off-curve counts, or
+    anything else besides stays 4.4/4.5/4.9.
+  - Not made when the contours do not pair as drawn: listed in another order
+    (judged as `varLib.interpolatable` judges 4.14, by its contour
+    statistics, two contours at a time, so no solver is needed), or starting
+    elsewhere or running the other way (judged by the on-curve points, which
+    the fix does not move, and for a contour with one or two on-curve points
+    by `align_contour` over the outline with the lines drawn as curves). The
+    fix would then pair the wrong points, and 4.4/4.5/4.9 (with `realign`
+    where it applies), 4.8, and 4.14/4.15 under `--interpolatable` stay.
+  - An open contour is counted from its first point, with no closing segment.
+
+### Changed
+
+- A glyph that gets 4.34 no longer gets 4.4, 4.5 or 4.9 for the same
+  difference, just as an order-only difference gets 4.19 and not 4.9.
+
+### For consumers
+
+- New code 4.34 in `CODES` (group `compatibility`, error), locator
+  `glyphName`, raw keys `reference` and `segments`. `RAW_KEYS["segments"]`
+  now describes 4.32's and 4.34's shapes.
+- Glyphs whose masters differ only by lines against curves now give one 4.34
+  instead of 4.4 + 4.5 + 4.9. A consumer keying on 4.4/4.5 for those sees
+  them disappear.
+
 ## [0.11.0] - 2026-11-26
 
 The outlines between the masters (`--topology`: buried points that come out
