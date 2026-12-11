@@ -75,7 +75,12 @@ about as much as the rest of the run, so it is off by default.
 `topology_tolerance` (`--topology-tolerance`, default 1 unit) is how far a
 point may come out, or two segments cross, and still count as on the edge. The rule is public in
 `designspace_lint.topology`, so an editor can mark the points live with
-`BuriedPointChecker(...).at(location)`.
+`BuriedPointChecker(...).at(location)`, or score many places at once with
+`.depths(locations)`. A 4.27 point also says where it comes out: the span of
+each axis it is out over (`extent`), and its counts again on the lattice of
+the full masters alone (`surfacingFull` / `checkedFull`), which a corrective
+sparse master added for the glyph does not refine, so they show whether the
+fault shrinks as masters are added.
 
 ### House order of composites: `--construction`
 

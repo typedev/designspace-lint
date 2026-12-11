@@ -56,6 +56,29 @@ def _where(location: dict) -> str:
     return ", ".join(f"{name}={_number(value)}" for name, value in location.items())
 
 
+def _across(extent: dict) -> str:
+    """The axes a point is out along, as ", across Weight 300–700, Width 50–100"."""
+    spans = [f"{name} {_number(lo)}–{_number(hi)}" for name, (lo, hi) in extent.items() if hi > lo]
+    return ", across " + ", ".join(spans) if spans else ""
+
+
+def _extent_ends(master_locations, supports):
+    """What each end of an extent touches: ``ends(axis, from, to)`` ->
+    [kind, kind], "axisEnd", "master" (a value of a master drawing the glyph)
+    or None; both values normalized."""
+
+    def kind(axis, value):
+        lo, default, hi = supports.get(axis, (0.0, 0.0, 0.0))
+        axis_ends = (-1.0 if lo < default else 0.0, 1.0 if hi > default else 0.0)
+        if any(abs(value - end) < 1e-9 for end in axis_ends):
+            return "axisEnd"
+        if any(abs(float(loc.get(axis, 0.0)) - value) < 1e-9 for loc in master_locations):
+            return "master"
+        return None
+
+    return lambda axis, lo, hi: [kind(axis, lo), kind(axis, hi)]
+
+
 def _point(contour: int, point: int) -> str:
     return f"point {point} of contour {contour}"
 
@@ -69,8 +92,6 @@ class TopologyChecker(GlyphsChecker):
     axes_between: int | str | None = "auto"
 
     def check(self) -> Iterator[CheckResult]:
-        from fontTools.varLib import models
-
         from .. import topology
 
         entry = self.entry
@@ -84,28 +105,18 @@ class TopologyChecker(GlyphsChecker):
             default_source = self._default_font_source(sub_doc, sources)
             if default_source is None:
                 continue
-            axes = [axis for axis in sub_doc.axes if not hasattr(axis, "values")]
-            supports = {
-                axis.name: tuple(
-                    axis.map_forward(v) for v in (axis.minimum, axis.default, axis.maximum)
-                )
-                for axis in axes
-            }
             # varLib's masters: the document's sources in order, normalized
             # through the axis maps.
-            masters = [source for _descriptor, source in pairs]
-            try:
-                locations = [
-                    models.normalizeLocation(descriptor.getFullDesignLocation(sub_doc), supports)
-                    for descriptor, _source in pairs
-                ]
-                model = models.VariationModel(locations, axisOrder=[axis.name for axis in axes])
-            except Exception as exc:  # duplicate locations and the like: 2.x reports them
-                logger.debug(f"no variation model for this slice: {exc}")
+            built = self._slice_model(sub_doc, pairs)
+            if built is None:
                 continue
+            axes, supports, masters, locations, model = built
             if default_source not in masters:
                 continue
             default_index = masters.index(default_source)
+            # The full masters, whose lattice a sparse master does not move
+            sparse_ids = self._sparse_masters(masters, default_source)
+            full = [id(source) not in sparse_ids for source in masters]
             names = [self._designspace_name(source) for source in masters]
             labels = {
                 name: self._label(source) for name, source in zip(names, masters, strict=True)
@@ -133,6 +144,7 @@ class TopologyChecker(GlyphsChecker):
                         tolerance,
                         user_of,
                         correspondence,
+                        full,
                     )
                 except Exception as exc:  # one glyph must not stop the scan
                     logger.warning(f"topology check of {glyph_name} failed: {exc}")
@@ -154,6 +166,7 @@ class TopologyChecker(GlyphsChecker):
         tolerance,
         user_of,
         correspondence,
+        full,
     ) -> Iterator[CheckResult]:
         import numpy as np
 
@@ -203,6 +216,10 @@ class TopologyChecker(GlyphsChecker):
                 "used": used,
                 "sampling": topology.Sampling(glyph_masters, used),
                 "locations": None,  # with their weights, for buried points only
+                # the full masters' lattice: indexes into masters_of, and the
+                # locations with their weights once needed
+                "grid": [k for k, m in enumerate(masters_of) if full[m]],
+                "full": None,
             }
         prepared = sampled[key]
         sub_model, masters_of, used = prepared["model"], prepared["masters"], prepared["used"]
@@ -223,9 +240,29 @@ class TopologyChecker(GlyphsChecker):
                 weights = topology.master_scalars_at(sub_model, locations)
                 prepared["locations"] = (locations, weights)
             locations, weights = prepared["locations"]
+            every_master_full = len(prepared["grid"]) == len(masters_of)
             surfacing = topology.buried_points_surfacing(
-                glyph_masters, locations=locations, weights=weights, checker=checker
+                glyph_masters,
+                locations=locations,
+                weights=weights,
+                checker=checker,
+                full_locations=locations if every_master_full else None,
             )
+            if surfacing and not every_master_full:
+                # the full masters' lattice, worked out only once a point comes out
+                if prepared["full"] is None:
+                    grid = prepared["grid"]
+                    full_used = topology.resolve_axes_between(
+                        glyph_masters, self.axes_between, grid_masters=grid
+                    )
+                    full_locations = topology.sample_locations(
+                        glyph_masters, axes_between=full_used, grid_masters=grid
+                    )
+                    prepared["full"] = (
+                        full_locations,
+                        topology.master_scalars_at(sub_model, full_locations),
+                    )
+                surfacing = topology.buried_points_counts(checker, surfacing, *prepared["full"])
             wandering = sorted(
                 checker.wandering(), key=lambda p: (-round(p.depth, 6), p.contour, p.point)
             )
@@ -241,7 +278,10 @@ class TopologyChecker(GlyphsChecker):
 
         found = correspondence.problems(glyph_name)
         if surfacing:
-            result = self._surfacing_result(glyph_name, surfacing, tolerance, user_of, found)
+            ends_of = _extent_ends(sub_model.origLocations, supports)
+            result = self._surfacing_result(
+                glyph_name, surfacing, tolerance, user_of, found, ends_of
+            )
             result.raw_data["axesBetween"] = used
             yield result
         if wandering:
@@ -488,7 +528,9 @@ class TopologyChecker(GlyphsChecker):
             "make this notch by itself; make the contours correspond first."
         )
 
-    def _surfacing_result(self, glyph_name, points, tolerance, user_of, found) -> CheckResult:
+    def _surfacing_result(
+        self, glyph_name, points, tolerance, user_of, found, ends_of
+    ) -> CheckResult:
         worst = points[0]
         where = _where(user_of(worst.location))
         if len(points) == 1:
@@ -501,10 +543,15 @@ class TopologyChecker(GlyphsChecker):
                 f"{len(points)} buried points come out of the ink between masters, "
                 f"up to {worst.depth:.1f} units"
             )
+        extents = {}
+        for p in points:
+            low = user_of({axis: lo for axis, (lo, _hi) in p.extent.items()})
+            high = user_of({axis: hi for axis, (_lo, hi) in p.extent.items()})
+            extents[id(p)] = {axis: [low[axis], high[axis]] for axis in p.extent if axis in low}
         lines = [
             f"{_point(p.contour, p.point)}: {p.depth:.1f} units out at "
-            f"{_where(user_of(p.location))} (at {p.surfacing} of {p.checked} locations "
-            f"checked; hidden in {len(p.masters_buried)} "
+            f"{_where(user_of(p.location))}{_across(extents[id(p)])} (at {p.surfacing} of "
+            f"{p.checked} locations checked; hidden in {len(p.masters_buried)} "
             f"master{'s' if len(p.masters_buried) != 1 else ''})"
             for p in points[:_LISTED]
         ]
@@ -524,6 +571,11 @@ class TopologyChecker(GlyphsChecker):
                     "normalizedLocation": dict(p.location),
                     "surfacing": p.surfacing,
                     "checked": p.checked,
+                    "surfacingFull": p.surfacing_full,
+                    "checkedFull": p.checked_full,
+                    "extent": extents[id(p)],
+                    "normalizedExtent": {a: [lo, hi] for a, (lo, hi) in p.extent.items()},
+                    "extentEnds": {a: ends_of(a, lo, hi) for a, (lo, hi) in p.extent.items()},
                     "mastersBuried": list(p.masters_buried),
                 }
                 for p in points

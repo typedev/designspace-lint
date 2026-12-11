@@ -5,6 +5,96 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Two requests from Font-Rover's work on corrective sparse masters: a
+composite's advance width out of step with its base's at a sparse master
+gets its own code, 4.36, and a 4.27 point says where its fault lies, not
+only its worst place.
+
+### Added
+
+- **4.36 COMPOSITE_WIDTH_SPARSE**, warning, group `coverage`, in the glyphs
+  phase of every run. A family keeps a composite exactly as wide as its base
+  (Aacute as A) in every full master, and at a sparse master the variable
+  font draws them apart. varLib builds each glyph's advance (HVAR, and gvar's
+  phantom points) over the masters whose layer has the glyph. So a sparse
+  master that draws the base and not the composite moves the base's width
+  alone: the composite keeps the width the other masters interpolate to.
+  Built with ufo2ft 3.9, TrueType and CFF2 alike: Light A 400, Bold A 600, a
+  sparse layer at weight 500 drawing A 700 and no Aacute gives A 700 and
+  Aacute 500 at weight 500. With Aacute drawn there 3 units narrower, 700
+  and 697.
+  - A master is sparse when it lacks a glyph the default master draws (a
+    corrective layer usually; a separate UFO that draws only some glyphs as
+    well; a layer that draws every glyph is a full master).
+  - The family's rule is read from its full masters: a composite (by the
+    default master's components) whose width equals its base's in every full
+    master that draws both, at least two of them. A composite wider or
+    narrower than its base in some full master is left alone.
+  - Reported per composite, base and sparse master that draws the base: when
+    the master leaves the composite out and the composite's width there, as
+    the font has it (deltas rounded as HVAR stores them), differs from the
+    base's; and when the master draws both with different widths.
+  - `raw_data`: `glyphName` (the composite), `baseGlyph`, `sourceName`,
+    `layerName`, `location` / `normalizedLocation` (the sparse master's),
+    `width`, `baseWidth`, `delta` (`baseWidth - width`), `drawnInSparse`.
+  - A run scoped with `glyphs=` reports a composite when it or its base is
+    among them.
+- **4.27 says where the fault lies.** Each item of `raw_data["points"]` now
+  also has:
+  - `surfacingFull` / `checkedFull`: the same counts on the lattice of the
+    full masters alone. `checked` counts locations on the lattice of every
+    master that draws the glyph, and each sparse master added for it adds
+    its values to that lattice, so the share could rise while the fault
+    shrank. The full masters' lattice does not move when a sparse master is
+    added. When no sparse master draws the glyph the two pairs are equal. It
+    is sampled as the glyph's own (`topology_axes_between`, "auto" resolved
+    on the full masters' grid), and only for glyphs that have a point out.
+  - `extent` / `normalizedExtent`: axis name -> [from, to], the span of the
+    sampled locations where the point comes out, on each axis. A fault that
+    is a zone reaching an axis' end shows as one. The text names the axes
+    the point is out across.
+  - `extentEnds`: axis name -> [kind, kind], each end "axisEnd", "master"
+    (the value of a master drawing the glyph) or None.
+- New public names in `designspace_lint.topology`:
+  - `BuriedPointChecker.depths(locations, weights=None)`: every buried
+    point's depth at each location, (locations, points), NaN where the point
+    is not checked; `BuriedPointChecker.points` lists the columns'
+    `(contour, point)`. A host scoring places itself needs no loop over
+    `at`.
+  - `buried_points_counts(checker, points, locations, weights=None)`, and
+    `full_locations` / `full_weights` on `buried_points_surfacing`: the
+    second count.
+  - `grid_masters` on `sample_locations` and `resolve_axes_between`: the
+    masters (indexes into `GlyphMasters.sources`) whose values make the
+    grid.
+  - `SurfacingPoint.extent`, `.surfacing_full`, `.checked_full`.
+
+- Measured on a large 4-axis designspace (86 masters, 14 of them sparse,
+  2 of those layers). 4.36 judged 6 composite/base pairs, found that 1
+  follows its base, and reported nothing: that one's widths agree. Every
+  other finding is the same. 4.27 rows carry `extent` and `extentEnds`.
+  None of its reported glyphs is drawn by a sparse master, so the
+  full-lattice counts equal the others. Timing, best of several runs on a
+  noisy machine: 35.8 s without `--topology` (main 36.6 s), 106.5 s with it
+  (main 113.1 s), so no measurable cost.
+
+### For consumers
+
+- New code 4.36 in `CODES`: group `coverage`, warning, locators
+  `glyphName`, `sourceName`, `layerName`. Raw keys also `baseGlyph`,
+  `baseWidth`, `delta`, `drawnInSparse`, `location`, `normalizedLocation`,
+  `width`. New `RAW_KEYS` entries: `baseWidth`, `delta`, `drawnInSparse`;
+  `RAW_KEYS` for `baseGlyph`, `width`, `location` and `normalizedLocation`
+  now mention 4.36.
+- 4.27: new keys in each `points` item (see `RAW_KEYS["points"]`):
+  `surfacingFull`, `checkedFull`, `extent`, `normalizedExtent`,
+  `extentEnds`. The finding's text names the axes a point is out across.
+- New public topology names listed above. `SurfacingPoint` gains fields
+  with defaults, so code that builds one keeps working.
+- No other code changes.
+
 ## [0.13.0] - 2026-12-08
 
 Two segments of an outline that cross between masters, where no master

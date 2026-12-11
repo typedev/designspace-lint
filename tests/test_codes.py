@@ -43,6 +43,7 @@ CODE_MODULES = {
     "checkers/components.py": 4,
     "checkers/topology.py": 4,
     "checkers/direction.py": 4,
+    "checkers/widths.py": 4,
     "checkers/kerning.py": 5,
     "checkers/fontinfo.py": 6,
     "checkers/rules.py": 7,

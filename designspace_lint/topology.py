@@ -83,9 +83,10 @@ once; install ``designspace-lint[topology]``.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 import numpy as np
@@ -112,6 +113,7 @@ __all__ = [
     "WanderingPoint",
     "curve_loops",
     "segment_turnovers",
+    "buried_points_counts",
     "buried_points_surfacing",
     "master_scalars",
     "master_scalars_at",
@@ -187,6 +189,15 @@ class SurfacingPoint:
     surfacing: int  # sampled locations where the point is outside
     checked: int  # sampled locations where the point was checked
     masters_buried: tuple[str, ...]  # masters hiding it
+    #: {axis name: (from, to)}, normalized: the span of the sampled locations
+    #: where the point is outside, on each axis.
+    extent: dict = field(default_factory=dict)
+    #: `surfacing` and `checked` on a second set of locations, when
+    #: `buried_points_surfacing` is given one (``full_locations``): the
+    #: lattice of the full masters alone, which a sparse master added for the
+    #: glyph does not change. None otherwise.
+    surfacing_full: int | None = None
+    checked_full: int | None = None
 
 
 @dataclass(frozen=True)
@@ -592,10 +603,15 @@ AUTO_LIMIT = 50_000
 AUTO = "auto"
 
 
-def _grid(masters: GlyphMasters, quarters: bool):
+def _grid(masters: GlyphMasters, quarters: bool, grid_masters: Sequence[int] | None = None):
     """(axis names, grid values per axis, values between them per axis)."""
     axis_names = list(masters.model.axisOrder or [])
-    locations = [dict(loc) for loc in masters.model.origLocations]
+    every = [dict(loc) for loc in masters.model.origLocations]
+    for loc in every:
+        for name in loc:
+            if name not in axis_names:
+                axis_names.append(name)
+    locations = every if grid_masters is None else [every[i] for i in grid_masters]
     for loc in locations:
         for name in loc:
             if name not in axis_names:
@@ -619,31 +635,41 @@ def _grid(masters: GlyphMasters, quarters: bool):
 
 
 def resolve_axes_between(
-    masters: GlyphMasters, axes_between: int | str | None = AUTO, quarters: bool = True
+    masters: GlyphMasters,
+    axes_between: int | str | None = AUTO,
+    quarters: bool = True,
+    grid_masters: Sequence[int] | None = None,
 ) -> int | None:
     """What ``axes_between`` comes to for this glyph: an int, or None for the whole product.
 
     "auto" is the whole product when it has at most `AUTO_LIMIT` locations,
-    `AXES_BETWEEN` otherwise.
+    `AXES_BETWEEN` otherwise. ``grid_masters`` as for `sample_locations`.
     """
     if axes_between != AUTO:
         return axes_between
-    _names, grid, between = _grid(masters, quarters)
+    _names, grid, between = _grid(masters, quarters, grid_masters)
     whole = math.prod(len(g) + len(b) for g, b in zip(grid, between, strict=True))
     return None if whole <= AUTO_LIMIT else AXES_BETWEEN
 
 
 def sample_locations(
-    masters: GlyphMasters, quarters: bool = True, axes_between: int | str | None = AUTO
+    masters: GlyphMasters,
+    quarters: bool = True,
+    axes_between: int | str | None = AUTO,
+    grid_masters: Sequence[int] | None = None,
 ) -> list[dict[str, float]]:
     """Normalized locations to check a glyph at (see the module docstring).
 
     ``quarters``: the quarters between grid values, or only the midpoints.
     ``axes_between``: at most this many axes between grid values at once;
     None for the whole product; "auto" (`resolve_axes_between`).
+    ``grid_masters``: the masters whose values make the grid, as indexes
+    into ``masters.sources``; None for all of them. Every master added
+    refines the grid, so counts over it grow with each one; the grid of the
+    full masters alone is a lattice a sparse master does not move.
     """
-    axes_between = resolve_axes_between(masters, axes_between, quarters)
-    axis_names, grid, between = _grid(masters, quarters)
+    axes_between = resolve_axes_between(masters, axes_between, quarters, grid_masters)
+    axis_names, grid, between = _grid(masters, quarters, grid_masters)
     count = len(axis_names)
     limit = count if axes_between is None else min(axes_between, count)
     found = []
@@ -706,6 +732,32 @@ class BuriedPointChecker:
             found.append(WanderingPoint(entry[1], entry[2], hiding, tuple(outside)))
         return found
 
+    @property
+    def points(self) -> list[tuple[int, int]]:
+        """``(contour, point)`` of each point buried in some master, in the
+        order of the columns of `depths`."""
+        return [(entry[1], entry[2]) for entry, _not_outside, _buried in self.candidates]
+
+    def depths(
+        self, locations: Sequence[dict[str, float]], weights: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Every buried point's depth at each location: (locations, `points`).
+
+        Positive inside the ink, negative outside (out when below
+        ``-threshold``); NaN where the point is not checked (a master that
+        contributes there keeps it outside). The per-place results behind
+        `buried_points_surfacing`, for a host that scores locations itself;
+        ``weights`` as there.
+        """
+        out = np.full((len(locations), len(self.candidates)), np.nan)
+        if not self.candidates or not len(locations):
+            return out
+        if weights is None:
+            weights = master_scalars_at(self.masters.model, locations)
+        for k, where, depth in _depth_chunks(self, weights):
+            out[where, k] = depth
+        return out
+
     def at(self, normalized_location: dict[str, float]) -> list[tuple[int, int, float, tuple]]:
         """The points that come out at one location: ``[(contour, point,
         how far out, (x, y))]``, worst first."""
@@ -726,6 +778,78 @@ class BuriedPointChecker:
         return found
 
 
+def _depth_chunks(checker: BuriedPointChecker, weights: np.ndarray, which=None):
+    """Depths of the checker's candidates at many locations, chunk by chunk.
+
+    Yields ``(candidate index, location indexes, depths)`` for the locations
+    where the candidate is checked. ``which``: the candidates to measure,
+    all by default.
+    """
+    candidates = checker.candidates
+    ks = list(range(len(candidates)) if which is None else which)
+    if not ks:
+        return
+    outline = checker.outline
+    master_vertices = checker.master_vertices
+    flat_vertices = master_vertices.reshape(len(master_vertices), -1)
+    for begin in range(0, len(weights), _CHUNK):
+        w = weights[begin : begin + _CHUNK]
+        contributing = np.abs(w) > _WEIGHT_EPSILON
+        checks = {k: ~(contributing & ~candidates[k][1][None, :]).any(axis=1) for k in ks}
+        wanted = np.logical_or.reduce(list(checks.values()))
+        if not wanted.any():
+            continue
+        rows = np.nonzero(wanted)[0]
+        # One matrix product per chunk, shared by every candidate
+        vertices = (w[rows] @ flat_vertices).reshape(len(rows), *master_vertices.shape[1:])
+        bounds = None
+        for k in ks:
+            mine = checks[k][rows]
+            if not mine.any():
+                continue
+            entry = candidates[k][0]
+            if mine.all():  # usually: no copy of the vertices, and shared bounds
+                if bounds is None:
+                    bounds = (vertices.min(axis=0), vertices.max(axis=0))
+                depth = _depths(vertices, outline, entry, bounds)
+            else:
+                depth = _depths(vertices[mine], outline, entry)
+            yield k, begin + rows[mine], depth
+
+
+def _counts(checker, locations, weights, which):
+    """(surfacing, checked) per candidate, counted for ``which`` only."""
+    if weights is None:
+        weights = master_scalars_at(checker.masters.model, locations)
+    surfacing = np.zeros(len(checker.candidates), dtype=np.int64)
+    checked = np.zeros(len(checker.candidates), dtype=np.int64)
+    for k, where, depth in _depth_chunks(checker, weights, which):
+        checked[k] += len(where)
+        surfacing[k] += int((depth < -checker.threshold).sum())
+    return surfacing, checked
+
+
+def buried_points_counts(
+    checker: BuriedPointChecker,
+    points: Sequence[SurfacingPoint],
+    locations: Sequence[dict[str, float]],
+    weights: np.ndarray | None = None,
+) -> list[SurfacingPoint]:
+    """``points`` with `SurfacingPoint.surfacing_full` and ``checked_full``
+    counted on ``locations`` (and ``weights``, or they are worked out).
+
+    What ``full_locations`` does in `buried_points_surfacing`, for a caller
+    that wants the second count only once some point comes out.
+    """
+    index = {point: k for k, point in enumerate(checker.points)}
+    which = [index[(p.contour, p.point)] for p in points]
+    surfacing, checked = _counts(checker, locations, weights, which)
+    return [
+        dataclasses.replace(p, surfacing_full=int(surfacing[k]), checked_full=int(checked[k]))
+        for p, k in zip(points, which, strict=True)
+    ]
+
+
 def buried_points_surfacing(
     masters: GlyphMasters,
     *,
@@ -734,12 +858,18 @@ def buried_points_surfacing(
     locations: list[dict[str, float]] | None = None,
     weights: np.ndarray | None = None,
     checker: BuriedPointChecker | None = None,
+    full_locations: list[dict[str, float]] | None = None,
+    full_weights: np.ndarray | None = None,
 ) -> list[SurfacingPoint]:
     """Buried points of one glyph that come out at a sampled location, worst first.
 
     ``weights`` (locations × masters) may be passed when several glyphs share
     the masters and the locations; ``checker`` when the glyph's is prepared
-    already (built with ``tolerance``).
+    already (built with ``tolerance``). ``full_locations`` (with
+    ``full_weights``, or they are worked out): a second set of locations,
+    usually ``sample_locations(..., grid_masters=<the full masters>)``, on
+    which the points found are counted again (`SurfacingPoint.surfacing_full`
+    and ``checked_full``); passing ``locations`` itself copies the counts.
     """
     if checker is None:
         checker = BuriedPointChecker(masters, tolerance)
@@ -747,8 +877,6 @@ def buried_points_surfacing(
     if not candidates:
         return []
     threshold = checker.threshold
-    outline = checker.outline
-    master_vertices = checker.master_vertices
 
     if locations is None:
         locations = sample_locations(masters, quarters)
@@ -760,56 +888,49 @@ def buried_points_surfacing(
     worst_index = np.full(count, -1)
     surfacing = np.zeros(count, dtype=np.int64)
     checked = np.zeros(count, dtype=np.int64)
-    flat_vertices = master_vertices.reshape(len(master_vertices), -1)
+    outside_at: list[list[np.ndarray]] = [[] for _ in range(count)]
 
-    for begin in range(0, len(locations), _CHUNK):
-        w = weights[begin : begin + _CHUNK]
-        contributing = np.abs(w) > _WEIGHT_EPSILON
-        checks = [
-            ~(contributing & ~not_outside[None, :]).any(axis=1)
-            for _entry, not_outside, _buried in candidates
-        ]
-        wanted = np.logical_or.reduce(checks)
-        if not wanted.any():
-            continue
-        rows = np.nonzero(wanted)[0]
-        # One matrix product per chunk, shared by every candidate
-        vertices = (w[rows] @ flat_vertices).reshape(len(rows), *master_vertices.shape[1:])
-        bounds = None
-        for k, (entry, _not_outside, _buried) in enumerate(candidates):
-            mine = checks[k][rows]
-            if not mine.any():
-                continue
-            if mine.all():  # usually: no copy of the vertices, and shared bounds
-                if bounds is None:
-                    bounds = (vertices.min(axis=0), vertices.max(axis=0))
-                depth = _depths(vertices, outline, entry, bounds)
-            else:
-                depth = _depths(vertices[mine], outline, entry)
-            outside = depth < -threshold
-            checked[k] += int(mine.sum())
+    for k, where, depth in _depth_chunks(checker, weights):
+        outside = depth < -threshold
+        checked[k] += len(where)
+        if outside.any():
             surfacing[k] += int(outside.sum())
-            if outside.any():
-                i = int(np.nanargmin(np.where(outside, depth, np.inf)))
-                if -depth[i] > worst[k]:
-                    worst[k] = float(-depth[i])
-                    worst_index[k] = begin + int(rows[np.nonzero(mine)[0][i]])
+            outside_at[k].append(where[outside])
+            i = int(np.nanargmin(np.where(outside, depth, np.inf)))
+            if -depth[i] > worst[k]:
+                worst[k] = float(-depth[i])
+                worst_index[k] = int(where[i])
+
+    found = [k for k in range(count) if surfacing[k]]
+    surfacing_full = checked_full = None
+    if full_locations is locations:
+        surfacing_full, checked_full = surfacing, checked
+    elif full_locations is not None and found:
+        surfacing_full, checked_full = _counts(checker, full_locations, full_weights, found)
 
     results = []
-    for k, (entry, _not_outside, buried) in enumerate(candidates):
-        if surfacing[k]:
-            hiding = tuple(s for s, b in zip(masters.sources, buried, strict=True) if b)
-            results.append(
-                SurfacingPoint(
-                    contour=entry[1],
-                    point=entry[2],
-                    depth=float(worst[k]),
-                    location=dict(locations[int(worst_index[k])]),
-                    surfacing=int(surfacing[k]),
-                    checked=int(checked[k]),
-                    masters_buried=hiding,
-                )
+    for k in found:
+        entry, _not_outside, buried = candidates[k]
+        hiding = tuple(s for s, b in zip(masters.sources, buried, strict=True) if b)
+        rows = np.concatenate(outside_at[k])
+        extent = {}
+        for axis in locations[int(rows[0])]:
+            values = [locations[int(i)][axis] for i in rows]
+            extent[axis] = (float(min(values)), float(max(values)))
+        results.append(
+            SurfacingPoint(
+                contour=entry[1],
+                point=entry[2],
+                depth=float(worst[k]),
+                location=dict(locations[int(worst_index[k])]),
+                surfacing=int(surfacing[k]),
+                checked=int(checked[k]),
+                masters_buried=hiding,
+                extent=extent,
+                surfacing_full=None if surfacing_full is None else int(surfacing_full[k]),
+                checked_full=None if checked_full is None else int(checked_full[k]),
             )
+        )
     # worst first; ties (to a millionth of a unit) by contour and point
     results.sort(key=lambda p: (-round(p.depth, 6), p.contour, p.point))
     return results

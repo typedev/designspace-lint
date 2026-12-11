@@ -356,6 +356,7 @@ class GlyphsChecker(BaseChecker):
         yield from self._check_components(glyph_names=self.only_glyphs)
         yield from self._check_slices(glyph_names=self.only_glyphs)
         yield from self._check_directions(glyph_names=self.only_glyphs)
+        yield from self._check_composite_widths(glyph_names=self.only_glyphs)
 
     def _check_directions(self, glyph_names: set[str] | None) -> Iterator[CheckResult]:
         """4.29-4.31 per slice, judged in its default master (`checkers/direction.py`).
@@ -472,6 +473,50 @@ class GlyphsChecker(BaseChecker):
             if sources:
                 slices.append((discrete_loc, sub_doc, sources, pairs))
         return slices or [({}, self.doc, list(entry.sources), [])]
+
+    def _slice_model(self, sub_doc, pairs):
+        """varLib's model of one slice, or None when it cannot be built.
+
+        Returns ``(axes, supports, masters, locations, model)``: the
+        continuous axes, {axis name: (minimum, default, maximum)} in design
+        space, the masters in document order (varLib's), their normalized
+        locations through the axis maps, and a VariationModel over them.
+        """
+        from fontTools.varLib import models
+
+        axes = [axis for axis in sub_doc.axes if not hasattr(axis, "values")]
+        supports = {
+            axis.name: tuple(
+                axis.map_forward(v) for v in (axis.minimum, axis.default, axis.maximum)
+            )
+            for axis in axes
+        }
+        masters = [source for _descriptor, source in pairs]
+        try:
+            locations = [
+                models.normalizeLocation(descriptor.getFullDesignLocation(sub_doc), supports)
+                for descriptor, _source in pairs
+            ]
+            model = models.VariationModel(locations, axisOrder=[axis.name for axis in axes])
+        except Exception as exc:  # duplicate locations and the like: 2.x reports them
+            logger.debug(f"no variation model for this slice: {exc}")
+            return None
+        return axes, supports, masters, locations, model
+
+    def _check_composite_widths(self, glyph_names: set[str] | None) -> Iterator[CheckResult]:
+        """4.36 per slice: a composite out of step with its base's width in a
+        sparse master (`checkers/widths.py`)."""
+        from .widths import CompositeWidths
+
+        if self.entry is None or len(self.entry.sources) < 2:
+            return
+        for _discrete_loc, sub_doc, sources, pairs in self._slices():
+            if len(sources) < 2 or not pairs:
+                continue
+            default_source = self._default_font_source(sub_doc, sources)
+            if default_source is None:
+                continue
+            yield from CompositeWidths(self, sub_doc, pairs, default_source).run(glyph_names)
 
     def _check_slices(self, glyph_names: set[str] | None) -> Iterator[CheckResult]:
         """Run the per-glyph rules over every interpolable slice."""

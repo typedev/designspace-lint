@@ -189,10 +189,11 @@ def test_point_tags_follow_the_ufo_segment_types():
     assert topology.point_tags([(0, 0, None), (10, 0, None)]) == [topology.TAG_CONIC] * 2
 
 
-def test_a_host_can_check_one_location_with_the_same_rule():
+def _glyph_masters():
+    """The K of designspace-lint#5 as `topology.GlyphMasters`."""
     from fontTools.varLib.models import VariationModel
 
-    masters = topology.GlyphMasters(
+    return topology.GlyphMasters(
         name="K",
         sources=("Light", "Bold"),
         model=VariationModel([{"Weight": 0.0}, {"Weight": 1.0}], axisOrder=["Weight"]),
@@ -215,6 +216,10 @@ def test_a_host_can_check_one_location_with_the_same_rule():
         tags=np.array([topology.TAG_ON] * 7, dtype=np.int8),
         design_axes={"Weight": (0, 0, 1000)},
     )
+
+
+def test_a_host_can_check_one_location_with_the_same_rule():
+    masters = _glyph_masters()
     checker = topology.BuriedPointChecker(masters)
     assert checker.at({"Weight": 0.0}) == []
     ((contour, point, depth, (x, y)),) = checker.at({"Weight": 0.5})
@@ -707,3 +712,105 @@ def test_a_crossing_that_traces_another_finding_there_is_left_to_it():
     # a vector inside one of the segments, the same way there as in the default
     flipped = topology.Turnover(1, 0, 1, "line", {"Weight": 0.5}, 1)
     assert len(kept(Out([], 0), [flipped], [])) == 2
+
+
+# --- where the fault lies: its extent, and counts a sparse master does not move ---
+
+
+def _with_medium_layer(medium):
+    """LIGHT and BOLD as UFOs, and a sparse layer master at weight 500 drawing K only."""
+    return build_designspace(
+        axes=[WEIGHT],
+        sources=[
+            {
+                "name": "Light",
+                "location": {"Weight": 0},
+                "glyphs": {"K": LIGHT, "space": FakeGlyph("space", unicodes=[0x20])},
+                "layers": {"medium": {"K": medium}},
+            },
+            {
+                "name": "Medium",
+                "path": "/tmp/fake/Light.ufo",
+                "layer_name": "medium",
+                "location": {"Weight": 500},
+            },
+            {
+                "name": "Bold",
+                "location": {"Weight": 1000},
+                "glyphs": {"K": BOLD, "space": FakeGlyph("space", unicodes=[0x20])},
+            },
+        ],
+    )
+
+
+def test_a_point_says_over_which_span_it_comes_out():
+    (finding,) = _found(_entry(("Light", 0, LIGHT), ("Bold", 1000, BOLD)))
+    worst = finding.raw_data["points"][0]
+    # sampled at 0, the quarters and 1000: out at the three quarters
+    assert worst["extent"] == {"Weight": [250.0, 750.0]}
+    assert worst["normalizedExtent"] == {"Weight": [0.25, 0.75]}
+    assert worst["extentEnds"] == {"Weight": [None, None]}
+    assert "across Weight 250–750" in finding.details
+    # no sparse master: the full masters' lattice is the glyph's own
+    assert (worst["surfacingFull"], worst["checkedFull"]) == (worst["surfacing"], worst["checked"])
+
+
+def test_a_sparse_master_refines_the_lattice_but_not_the_full_masters_count():
+    (alone,) = _found(_entry(("Light", 0, LIGHT), ("Bold", 1000, BOLD)))
+    before = alone.raw_data["points"][0]
+    # a corrective master at 500 that keeps the tip a little inside, yet not
+    # enough for the quarters either side
+    (finding,) = _found(_with_medium_layer(_k(300, (195, 350))))
+    after = finding.raw_data["points"][0]
+    assert after["checked"] > before["checked"]  # its values refine the grid
+    assert after["checkedFull"] == before["checked"]  # the full masters' lattice does not move
+    assert after["surfacingFull"] < before["surfacing"]  # and on it the fault shrank
+    assert after["surfacingFull"] <= after["checkedFull"]
+
+
+def test_a_fault_along_a_whole_axis_reaches_its_ends():
+    width = {"name": "Width", "tag": "wdth", "minimum": 0, "default": 0, "maximum": 1000}
+    sources = []
+    for name, weight, wide in (("LN", 0, 0), ("BN", 1000, 0), ("LW", 0, 1000), ("BW", 1000, 1000)):
+        glyph = LIGHT if weight == 0 else BOLD
+        sources.append(
+            {"name": name, "location": {"Weight": weight, "Width": wide}, "glyphs": {"K": glyph}}
+        )
+    (finding,) = _found(build_designspace(axes=[WEIGHT, width], sources=sources))
+    worst = finding.raw_data["points"][0]
+    assert worst["extent"] == {"Weight": [250.0, 750.0], "Width": [0.0, 1000.0]}
+    assert worst["extentEnds"] == {"Weight": [None, None], "Width": ["axisEnd", "axisEnd"]}
+
+
+def test_an_extent_end_on_a_master_value_says_so():
+    from designspace_lint.checkers.topology import _extent_ends
+
+    ends = _extent_ends([{}, {"Weight": 0.5}, {"Weight": 1.0}], {"Weight": (0, 0, 1000)})
+    assert ends("Weight", 0.5, 0.75) == ["master", None]
+    assert ends("Weight", 0.0, 1.0) == ["axisEnd", "axisEnd"]
+    # an axis whose default is its minimum has no negative half
+    assert ends("Weight", -1.0, 0.25) == [None, None]
+
+
+def test_a_host_can_have_every_points_depth_at_every_place():
+    masters = _glyph_masters()
+    checker = topology.BuriedPointChecker(masters)
+    locations = [{"Weight": 0.0}, {"Weight": 0.5}, {"Weight": 1.0}]
+    depths = checker.depths(locations)
+    assert depths.shape == (3, len(checker.points))
+    column = checker.points.index((1, 0))
+    assert depths[1, column] == pytest.approx(-63.9, abs=0.2)  # out halfway
+    assert depths[0, column] > 0 and depths[2, column] > 0  # buried in the masters
+    ((_contour, _point, out, _xy),) = checker.at({"Weight": 0.5})
+    assert out == pytest.approx(-depths[1, column])
+
+
+def test_a_host_can_count_the_points_found_on_a_second_lattice():
+    masters = _glyph_masters()
+    checker = topology.BuriedPointChecker(masters)
+    found = topology.buried_points_surfacing(masters, checker=checker)
+    coarse = topology.sample_locations(masters, quarters=False)
+    (counted,) = topology.buried_points_counts(checker, found, coarse)
+    assert (counted.surfacing_full, counted.checked_full) == (1, 3)  # out at 0.5 of 0, 0.5, 1
+    (direct,) = topology.buried_points_surfacing(masters, checker=checker, full_locations=coarse)
+    assert (direct.surfacing_full, direct.checked_full) == (1, 3)

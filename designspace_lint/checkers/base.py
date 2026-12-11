@@ -352,6 +352,22 @@ class BaseChecker(ABC):
             self._layer_memo[key] = memo
         return memo
 
+    def _sparse_masters(self, sources, default_source) -> set[int]:
+        """`id()`s of the masters that draw only some glyphs.
+
+        A master is sparse when it lacks a glyph the default master draws:
+        varLib builds each glyph over the masters that have it, so such a
+        master leaves those glyphs to the others. Judged by what it draws,
+        not by its name or by being a layer -- a corrective layer master
+        usually is sparse, a layer that draws every glyph is not.
+        """
+        default_keys = self._own_keys(default_source)
+        return {
+            id(source)
+            for source in sources
+            if source is not default_source and not default_keys <= self._own_keys(source)
+        }
+
     def _own_keys(self, source) -> frozenset[str]:
         """Glyph names this master actually draws, without a layer fallback."""
         if source is None:
