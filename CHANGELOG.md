@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-12
+
+Font-Rover's follow-up on the smooth-point checks: their thresholds become
+options of the run, and 4.37 names each master's own turn.
+
+### Added
+
+- The smooth-point thresholds are options of the run: `smooth_offset`
+  (4.37 and 4.38, units), `smooth_angle` (4.38, degrees) and `bend_angle`
+  (4.37, degrees) on `Linter`, `lint`, `iter_lint` and `lint_path`, and
+  `--smooth-offset`, `--smooth-angle`, `--bend-angle` on the command line.
+  None keeps the defaults (`smooth.SMOOTH_OFFSET` 1.5, `SMOOTH_ANGLE` 2,
+  `BEND_ANGLE` 5); a negative value is a ValueError. Masters derived from
+  others and rounded again carry more than one rounding's 1.4 units, and a
+  host may want them left out. 4.38 applies them master by master: a master
+  under them is not in `mastersBent`, and a point no master bends is not
+  reported. `angleThreshold` / `offsetThreshold` in raw_data give the values
+  in force. A `glyphs=` run honours them.
+- 4.37 points carry `mastersTurn`: `{"sourceName", "angle"}` for each master
+  contributing at the worst place, with the point's turn in that master,
+  largest first (`mastersAngle` is the first one's angle). Public:
+  `topology.SmoothBend.masters_turn`.
+
+### Fixed
+
+- 4.37/4.38: the text formatted the unrounded angle and offset while
+  raw_data rounds them to 2 decimals, so the two could differ in the first
+  decimal. Both now use the rounded values.
+
+### For consumers
+
+- New keyword arguments `smooth_offset`, `smooth_angle`, `bend_angle`
+  (default None) on `Linter`, `lint`, `iter_lint`, `lint_path`. Nothing
+  changes for a run that does not pass them.
+- New raw key item `mastersTurn` in 4.37's `points`.
+
 ## [0.15.0] - 2026-12-11
 
 Font-Rover's request: smooth points that bend. A point the masters mark
