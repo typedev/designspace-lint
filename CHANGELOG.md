@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Font-Rover's request: smooth points that bend. A point the masters mark
+smooth and keep straight can turn between them, and the variable font draws
+a corner there; fontTools' interpolatable (4.17) misses it when the turn is
+away from the midpoint of two neighbouring masters.
+
+### Added
+
+- **4.37 SMOOTH_POINT_BENDS**, warning, group `topology`, in the
+  `--topology` phase. An on-curve point marked smooth in every master that
+  draws the glyph, with a point on each side, is measured at every sampled
+  location as 4.27 samples them (`topology_axes_between`, the full masters'
+  lattice for the `…Full` counts). A location counts when the point turns
+  there by `smooth.BEND_ANGLE` (5°) more than in any master contributing to
+  it, and the shorter side ends at least `smooth.SMOOTH_OFFSET` (1.5) units
+  off the line of the other. One finding per glyph and slice.
+  - `raw_data`: `glyphName`, `location` / `normalizedLocation` (the worst
+    point's worst place), `angleThreshold`, `offsetThreshold`, `axesBetween`,
+    `correspondence` (as 4.27), and `points`, worst angle first, each:
+    `contour`, `point` (UFO order), `angle` (degrees, 0–180, unsigned: the
+    turn from the incoming side to the outgoing one at the worst place),
+    `offset` (units), `mastersAngle` (the largest turn among the masters
+    contributing there), `location` / `normalizedLocation`, `bending` /
+    `checked`, `bendingFull` / `checkedFull`, `extent` / `normalizedExtent` /
+    `extentEnds` as in 4.27.
+- **4.38 SMOOTH_POINT_BENT**, info, group `components`, in the glyphs phase
+  of every run: an on-curve point a master marks smooth turns there by
+  `smooth.SMOOTH_ANGLE` (2°) with its shorter side at least
+  `smooth.SMOOTH_OFFSET` units off line. The flag is not compiled; the font
+  draws the corner. One finding per glyph and slice; `raw_data`:
+  `glyphName`, `sourceName` (the worst master), `angleThreshold`,
+  `offsetThreshold`, `points` (`contour`, `point`, `angle` and `offset` in
+  the worst master, `mastersBent`: `{"sourceName", "angle", "offset"}` per
+  master, worst first).
+- The offset floor is the rounding of integer coordinates, which alone puts a
+  straight point up to about 1.4 units off line.
+
+### For consumers
+
+- New public module `designspace_lint.smooth`: `bend`, `smooth_points`,
+  `bent_smooth_points`, `Bend`, `SMOOTH_ANGLE`, `BEND_ANGLE`,
+  `SMOOTH_OFFSET`. New in `designspace_lint.topology`: `SmoothBend`,
+  `smooth_bends`, `smooth_bends_counts`, `smooth_master_angles`.
+- New raw keys `angleThreshold`, `offsetThreshold`; `points` documents the
+  4.37 and 4.38 items.
+- 4.17 stays as it is, beside 4.37: it is fontTools' test, opt-in, and it
+  also looks at points that are straight without the flag.
+
 ## [0.14.0] - 2026-12-11
 
 Two requests from Font-Rover's work on corrective sparse masters: a

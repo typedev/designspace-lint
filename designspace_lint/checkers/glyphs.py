@@ -49,6 +49,7 @@ from ..model import (
 from .base import BaseChecker
 from .components import component_findings
 from .line_curve import line_curve_segments
+from .smooth import bent_smooth_result
 from .unicodes import designspace_skip_export, unicode_findings
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,9 @@ COMPONENT_ORDER = 19  # same components, drawn in a different order
 # 20-21 are the --construction checks (checkers/construction.py), 22-23 the
 # unicode checks within one master (checkers/unicodes.py), 24-26 components
 # and open contours (checkers/components.py), 27, 28, 32 and 33 the
-# --topology checks, 29-31 contour direction (checkers/direction.py).
+# --topology checks, 29-31 contour direction (checkers/direction.py), 35 and
+# 37 --topology too, 36 composite widths (checkers/widths.py), 38 smooth points
+# drawn with a corner (checkers/smooth.py).
 LINE_CURVE_MISMATCH = 34  # a segment is a line in some masters, a curve in others
 
 # Minimum area threshold to consider direction meaningful
@@ -223,7 +226,7 @@ class _Outline:
     structure digests, so they are the ones `glyph.drawPoints` gives.
     """
 
-    __slots__ = ("recording", "contours", "components")
+    __slots__ = ("recording", "contours", "components", "smooth")
 
     def __init__(self, glyph):
         recording = RecordingPointPen()
@@ -233,17 +236,21 @@ class _Outline:
         self.contours: list[list[tuple]] = []
         #: Each component as (base glyph name, transformation).
         self.components: list[tuple[str, tuple]] = []
-        current = None
+        #: Each contour's smooth flags, point by point.
+        self.smooth: list[list[bool]] = []
+        current = flags = None
         for method, args, kwargs in recording.value:
             if method == "beginPath":
-                current = []
+                current, flags = [], []
             elif method == "addPoint":
                 pt = args[0]
                 segment_type = args[1] if len(args) > 1 else kwargs.get("segmentType")
                 current.append((pt[0], pt[1], segment_type))
+                flags.append(bool(args[2] if len(args) > 2 else kwargs.get("smooth")))
             elif method == "endPath":
                 self.contours.append(current)
-                current = None
+                self.smooth.append(flags)
+                current = flags = None
             elif method == "addComponent":
                 transformation = args[1] if len(args) > 1 else kwargs.get("transformation")
                 self.components.append((args[0], tuple(transformation)))
@@ -928,6 +935,7 @@ class GlyphsChecker(BaseChecker):
 
         num_sources = 0
         outlines: dict[str, _Outline] = {}  # source label -> its outline
+        master_outlines: list[tuple] = []  # (source, outline), for 4.38
         reference = None  # the default master's label, when it draws the glyph
 
         for source in sources:
@@ -943,6 +951,7 @@ class GlyphsChecker(BaseChecker):
 
             outline = _Outline(glyph)
             outlines[source_name] = outline
+            master_outlines.append((source, outline))
             if source is default_source:
                 reference = source_name
             if not outline.contours and not outline.components:
@@ -1377,6 +1386,10 @@ class GlyphsChecker(BaseChecker):
             )
 
         results.extend(self._empty_glyph_results(glyph_name, drawn_sources, empty_sources))
+
+        bent = bent_smooth_result(self, glyph_name, master_outlines)
+        if bent is not None:
+            results.append(bent)
 
         return results
 

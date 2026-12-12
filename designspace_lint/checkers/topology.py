@@ -12,6 +12,8 @@ Codes (category 4):
 - 4.33: a cubic curve loops between masters
 - 4.35: two segments cross between masters and in no master, and the
   instance there has a spike, a notch or a sliver
+- 4.37: a point marked smooth in every master bends between them, and the
+  instance there has a corner (`designspace_lint.smooth`)
 
 The rule and its definitions are in `designspace_lint.topology`. The masters,
 their normalized locations and the model are varLib's: the designspace's
@@ -39,6 +41,7 @@ BURIED_POINT_WANDERS = 28
 SEGMENT_TURNS_OVER = 32
 CURVE_LOOPS = 33
 SEGMENTS_CROSS = 35
+SMOOTH_POINT_BENDS = 37
 
 # How many points a finding's text lists; raw_data has them all.
 _LISTED = 5
@@ -232,15 +235,36 @@ class TopologyChecker(GlyphsChecker):
             tags=np.array(tags, dtype=np.int8),
             design_axes=supports,
         )
-        checker = topology.BuriedPointChecker(glyph_masters, tolerance)
-        surfacing, wandering = [], []
-        if checker.candidates:
+        every_master_full = len(prepared["grid"]) == len(masters_of)
+
+        def sampled_at():
+            """The sampled locations and their weights, worked out once per set of masters."""
             if prepared["locations"] is None:
                 locations = topology.sample_locations(glyph_masters, axes_between=used)
                 weights = topology.master_scalars_at(sub_model, locations)
                 prepared["locations"] = (locations, weights)
-            locations, weights = prepared["locations"]
-            every_master_full = len(prepared["grid"]) == len(masters_of)
+            return prepared["locations"]
+
+        def full_lattice():
+            """The full masters' lattice, worked out only once something is found."""
+            if prepared["full"] is None:
+                grid = prepared["grid"]
+                full_used = topology.resolve_axes_between(
+                    glyph_masters, self.axes_between, grid_masters=grid
+                )
+                full_locations = topology.sample_locations(
+                    glyph_masters, axes_between=full_used, grid_masters=grid
+                )
+                prepared["full"] = (
+                    full_locations,
+                    topology.master_scalars_at(sub_model, full_locations),
+                )
+            return prepared["full"]
+
+        checker = topology.BuriedPointChecker(glyph_masters, tolerance)
+        surfacing, wandering = [], []
+        if checker.candidates:
+            locations, weights = sampled_at()
             surfacing = topology.buried_points_surfacing(
                 glyph_masters,
                 locations=locations,
@@ -249,20 +273,7 @@ class TopologyChecker(GlyphsChecker):
                 full_locations=locations if every_master_full else None,
             )
             if surfacing and not every_master_full:
-                # the full masters' lattice, worked out only once a point comes out
-                if prepared["full"] is None:
-                    grid = prepared["grid"]
-                    full_used = topology.resolve_axes_between(
-                        glyph_masters, self.axes_between, grid_masters=grid
-                    )
-                    full_locations = topology.sample_locations(
-                        glyph_masters, axes_between=full_used, grid_masters=grid
-                    )
-                    prepared["full"] = (
-                        full_locations,
-                        topology.master_scalars_at(sub_model, full_locations),
-                    )
-                surfacing = topology.buried_points_counts(checker, surfacing, *prepared["full"])
+                surfacing = topology.buried_points_counts(checker, surfacing, *full_lattice())
             wandering = sorted(
                 checker.wandering(), key=lambda p: (-round(p.depth, 6), p.contour, p.point)
             )
@@ -273,7 +284,20 @@ class TopologyChecker(GlyphsChecker):
             crossings = _without_traces(
                 glyph_masters, crossings, checker, turnovers, loops, tolerance
             )
-        if not (surfacing or wandering or turnovers or loops or crossings):
+        bends = []
+        smooth = _smooth_everywhere(outlines, items, reference)
+        if smooth:
+            locations, weights = sampled_at()
+            bends = topology.smooth_bends(
+                glyph_masters,
+                smooth,
+                locations=locations,
+                weights=weights,
+                full_locations=locations if every_master_full else None,
+            )
+            if bends and not every_master_full:
+                bends = topology.smooth_bends_counts(glyph_masters, bends, *full_lattice())
+        if not (surfacing or wandering or turnovers or loops or crossings or bends):
             return
 
         found = correspondence.problems(glyph_name)
@@ -301,6 +325,11 @@ class TopologyChecker(GlyphsChecker):
             yield result
         if crossings:
             result = self._crossing_result(glyph_name, crossings, tolerance, user_of, found)
+            result.raw_data["axesBetween"] = used
+            yield result
+        if bends:
+            ends_of = _extent_ends(sub_model.origLocations, supports)
+            result = self._bend_result(glyph_name, bends, user_of, found, ends_of)
             result.raw_data["axesBetween"] = used
             yield result
 
@@ -528,6 +557,81 @@ class TopologyChecker(GlyphsChecker):
             "make this notch by itself; make the contours correspond first."
         )
 
+    def _bend_result(self, glyph_name, bends, user_of, found, ends_of) -> CheckResult:
+        from ..smooth import BEND_ANGLE, SMOOTH_OFFSET
+
+        worst = bends[0]
+        where = _where(user_of(worst.location))
+        if len(bends) == 1:
+            description = (
+                f"smooth {_point(worst.contour, worst.point)} bends by {worst.angle:.1f}° "
+                "between masters"
+            )
+        else:
+            description = (
+                f"{len(bends)} smooth points bend between masters, up to {worst.angle:.1f}°"
+            )
+        extents = {}
+        for b in bends:
+            low = user_of({axis: lo for axis, (lo, _hi) in b.extent.items()})
+            high = user_of({axis: hi for axis, (_lo, hi) in b.extent.items()})
+            extents[id(b)] = {axis: [low[axis], high[axis]] for axis in b.extent if axis in low}
+        lines = [
+            f"{_point(b.contour, b.point)}: {b.angle:.1f}°, the shorter side "
+            f"{b.offset:.1f} units off line, at {_where(user_of(b.location))}"
+            f"{_across(extents[id(b)])} (at {b.bending} of {b.checked} locations checked; "
+            f"{b.masters_angle:.1f}° in the masters there)"
+            for b in bends[:_LISTED]
+        ]
+        if len(bends) > _LISTED:
+            lines.append(f"{len(bends) - _LISTED} more")
+        raw = {
+            "glyphName": glyph_name,
+            "location": user_of(worst.location),
+            "normalizedLocation": dict(worst.location),
+            "angleThreshold": BEND_ANGLE,
+            "offsetThreshold": SMOOTH_OFFSET,
+            "points": [
+                {
+                    "contour": b.contour,
+                    "point": b.point,
+                    "angle": round(b.angle, 2),
+                    "offset": round(b.offset, 2),
+                    "mastersAngle": round(b.masters_angle, 2),
+                    "location": user_of(b.location),
+                    "normalizedLocation": dict(b.location),
+                    "bending": b.bending,
+                    "checked": b.checked,
+                    "bendingFull": b.bending_full,
+                    "checkedFull": b.checked_full,
+                    "extent": extents[id(b)],
+                    "normalizedExtent": {a: [lo, hi] for a, (lo, hi) in b.extent.items()},
+                    "extentEnds": {a: ends_of(a, lo, hi) for a, (lo, hi) in b.extent.items()},
+                }
+                for b in bends
+            ],
+        }
+        if found:
+            raw["correspondence"] = found
+        return self._make_result(
+            code=SMOOTH_POINT_BENDS,
+            description=description,
+            glyph_name=glyph_name,
+            location=where,
+            details=(
+                "Every master marks these points smooth and keeps them nearly straight; "
+                "between the masters they turn, and the variable font draws a corner "
+                "there. The handles are in line in each master, but their lengths are in "
+                "different ratios and they point different ways, so a blend of them is "
+                "not in line. "
+                + "; ".join(lines)
+                + ". Handles in the same ratio in the masters around, or a sparse master at "
+                "the worst location, fix it." + self._correspondence_note(found)
+            ),
+            severity=SEVERITY_DESIGN,
+            raw_data=raw,
+        )
+
     def _surfacing_result(
         self, glyph_name, points, tolerance, user_of, found, ends_of
     ) -> CheckResult:
@@ -661,6 +765,19 @@ class TopologyChecker(GlyphsChecker):
             severity=SEVERITY_DESIGN,
             raw_data=raw,
         )
+
+
+def _smooth_everywhere(outlines, items, reference) -> list[tuple[int, int]]:
+    """The default master's smooth points that every master drawing the glyph
+    marks smooth too: ``[(contour, point)]``."""
+    from ..smooth import smooth_points
+
+    drawing = [o for o, item in zip(outlines, items, strict=True) if item is not None]
+    flags = [
+        [all(o.smooth[c][i] for o in drawing) for i in range(len(contour))]
+        for c, contour in enumerate(reference.contours)
+    ]
+    return smooth_points(reference.contours, flags)
 
 
 def _without_traces(masters, crossings, checker, turnovers, loops, tolerance=1.0):

@@ -19,10 +19,11 @@ from designspace_lint.loader import DesignSpace, Source
 
 
 class FakePoint:
-    def __init__(self, x, y, type="line"):
+    def __init__(self, x, y, type="line", smooth=False):
         self.x = x
         self.y = y
         self.type = type
+        self.smooth = smooth
 
 
 class FakeContour:
@@ -74,7 +75,7 @@ class FakeGlyph:
             pen.beginPath()
             for point in contour.points:
                 segment_type = point.type if point.type != "offcurve" else None
-                pen.addPoint((point.x, point.y), segmentType=segment_type)
+                pen.addPoint((point.x, point.y), segmentType=segment_type, smooth=point.smooth)
             pen.endPath()
         for component in self.components:
             pen.addComponent(component.baseGlyph, component.transformation)

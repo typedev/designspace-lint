@@ -122,6 +122,10 @@ __all__ = [
     "resolve_axes_between",
     "sample_locations",
     "segment_crossings",
+    "SmoothBend",
+    "smooth_bends",
+    "smooth_bends_counts",
+    "smooth_master_angles",
 ]
 
 #: Default tolerance: a point up to this far outside counts as on the edge.
@@ -1839,3 +1843,232 @@ def segment_crossings(
     ]
     out.sort(key=lambda c: (-round(c.depth, 6), c.segments))
     return out
+
+
+# =============================================================================
+# Smooth points that bend between masters (4.37)
+# =============================================================================
+#
+# The angle and the offset are `designspace_lint.smooth`'s, measured at every
+# sampled location on the interpolated points. A location counts when the
+# point turns there by `smooth.BEND_ANGLE` more than in any master that
+# contributes to it, with an offset of at least `smooth.SMOOTH_OFFSET`: a
+# master drawn with a corner (a smooth flag left on one) bends the locations
+# around it as much, and that is the master's own finding (4.38).
+
+
+@dataclass(frozen=True)
+class SmoothBend:
+    """A smooth point that bends between masters more than in them."""
+
+    contour: int  # contour index in the glyph
+    point: int  # point index in that contour (UFO order)
+    angle: float  # the turn at the worst location, degrees, 0 to 180, unsigned
+    offset: float  # the shorter side's offset there, units
+    location: dict  # the worst sampled location (largest angle), normalized
+    bending: int  # sampled locations where it bends
+    checked: int  # sampled locations it was measured at
+    #: the largest angle among the masters contributing at the worst location
+    masters_angle: float
+    #: {axis name: (from, to)}, normalized: the span of the locations where it bends.
+    extent: dict = field(default_factory=dict)
+    #: `bending` and `checked` on ``full_locations``, when given; None otherwise.
+    bending_full: int | None = None
+    checked_full: int | None = None
+
+
+def _turns(before: np.ndarray, point: np.ndarray, after: np.ndarray):
+    """(angle in degrees, offset in units), elementwise over (..., 2) arrays:
+    `smooth.bend` over arrays."""
+    incoming = point - before
+    outgoing = after - point
+    len_in = np.hypot(incoming[..., 0], incoming[..., 1])
+    len_out = np.hypot(outgoing[..., 0], outgoing[..., 1])
+    cross = incoming[..., 0] * outgoing[..., 1] - incoming[..., 1] * outgoing[..., 0]
+    dot = incoming[..., 0] * outgoing[..., 0] + incoming[..., 1] * outgoing[..., 1]
+    angle = np.degrees(np.arctan2(np.abs(cross), dot))
+    shorter = np.minimum(len_in, len_out)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sine = np.abs(cross) / (len_in * len_out)
+    offset = np.where(dot < 0, shorter, shorter * sine)
+    empty = (len_in == 0) | (len_out == 0)
+    return np.where(empty, 0.0, angle), np.where(empty, 0.0, offset)
+
+
+def _smooth_indexes(masters: GlyphMasters, points) -> np.ndarray:
+    """(3, K): the flat indexes of each point's neighbour before, itself, the one after."""
+    ends = np.asarray(masters.contours, dtype=np.int64)
+    starts = np.concatenate([[0], ends[:-1] + 1])
+    out = []
+    for contour, point in points:
+        start, n = int(starts[contour]), int(ends[contour] - starts[contour] + 1)
+        out.append([start + (point - 1) % n, start + point, start + (point + 1) % n])
+    return np.array(out, dtype=np.int64).reshape(-1, 3).T
+
+
+def smooth_master_angles(masters: GlyphMasters, points) -> np.ndarray:
+    """Each point's angle in each master: (masters, points), degrees."""
+    before, point, after = _smooth_indexes(masters, points)
+    p = masters.points
+    return _turns(p[:, before], p[:, point], p[:, after])[0]
+
+
+def _smooth_chunks(masters, points, weights, angle, offset):
+    """Yields ``(rows, angles, offsets, bending, masters' angles)`` chunk by chunk:
+    the first three (rows, points), the last as many as ``bending`` has
+    true entries, in their order. The masters' angles are worked out only
+    where a location turns by ``angle`` at all."""
+    before, point, after = _smooth_indexes(masters, points)
+    selected = np.concatenate([before, point, after])
+    master_points = masters.points[:, selected].reshape(len(masters.points), -1)
+    in_masters = smooth_master_angles(masters, points)  # (M, K)
+    k = len(points)
+    for begin in range(0, len(weights), _CHUNK):
+        w = weights[begin : begin + _CHUNK]
+        xy = (w @ master_points).reshape(len(w), 3, k, 2)
+        angles, offsets = _turns(xy[:, 0], xy[:, 1], xy[:, 2])
+        bending = (angles >= angle) & (offsets >= offset)
+        if not bending.any():
+            continue
+        r, q = np.nonzero(bending)
+        contributing = np.abs(w[r]) > _WEIGHT_EPSILON  # (hits, M)
+        own = np.where(contributing, in_masters[:, q].T, 0.0).max(axis=1)
+        keep = angles[r, q] - own >= angle
+        bending[r[~keep], q[~keep]] = False
+        if bending.any():
+            rows = np.arange(begin, begin + len(w))
+            yield rows, angles, offsets, bending, own[keep]
+
+
+def smooth_bends(
+    masters: GlyphMasters,
+    points: Sequence[tuple[int, int]],
+    *,
+    angle: float | None = None,
+    offset: float | None = None,
+    quarters: bool = True,
+    locations: list[dict[str, float]] | None = None,
+    weights: np.ndarray | None = None,
+    full_locations: list[dict[str, float]] | None = None,
+    full_weights: np.ndarray | None = None,
+) -> list[SmoothBend]:
+    """Smooth points of one glyph that bend at a sampled location, worst angle first.
+
+    ``points``: ``[(contour, point)]``, the smooth points to measure (each
+    between its two neighbours in the contour; `smooth.smooth_points` finds
+    them in a master). ``angle`` and ``offset`` default to
+    `smooth.BEND_ANGLE` and `smooth.SMOOTH_OFFSET`. ``locations``,
+    ``weights``, ``full_locations`` and ``full_weights`` as for
+    `buried_points_surfacing`.
+    """
+    from .smooth import BEND_ANGLE, SMOOTH_OFFSET
+
+    angle = BEND_ANGLE if angle is None else angle
+    offset = SMOOTH_OFFSET if offset is None else offset
+    points = list(points)
+    if not points:
+        return []
+    if locations is None:
+        locations = sample_locations(masters, quarters)
+    if weights is None:
+        weights = master_scalars_at(masters.model, locations)
+    k = len(points)
+    worst = np.full(k, -1.0)
+    worst_row = np.full(k, -1)
+    worst_offset = np.zeros(k)
+    worst_own = np.zeros(k)
+    bending_count = np.zeros(k, dtype=np.int64)
+    bending_rows: list[list[np.ndarray]] = [[] for _ in range(k)]
+    for rows, angles, offsets, bending, own in _smooth_chunks(
+        masters, points, weights, angle, offset
+    ):
+        bending_count += bending.sum(axis=0)
+        hit_rows, hit_points = np.nonzero(bending)
+        own_of = {
+            (int(r), int(q)): float(v) for r, q, v in zip(hit_rows, hit_points, own, strict=True)
+        }
+        masked = np.where(bending, angles, -1.0)
+        best = masked.argmax(axis=0)
+        for q in np.nonzero(bending.any(axis=0))[0]:
+            r = int(best[q])
+            bending_rows[q].append(rows[bending[:, q]])
+            if masked[r, q] > worst[q]:
+                worst[q] = masked[r, q]
+                worst_row[q] = rows[r]
+                worst_offset[q] = offsets[r, q]
+                worst_own[q] = own_of[(r, int(q))]
+    found = [q for q in range(k) if bending_count[q]]
+    if not found:
+        return []
+    full_bending = full_checked = None
+    if full_locations is locations:
+        full_bending, full_checked = bending_count, len(locations)
+    elif full_locations is not None:
+        chosen = [points[q] for q in found]
+        full_bending = np.zeros(k, dtype=np.int64)
+        full_bending[found] = _smooth_counts(
+            masters, chosen, full_locations, full_weights, angle, offset
+        )
+        full_checked = len(full_locations)
+    results = [
+        SmoothBend(
+            contour=int(points[q][0]),
+            point=int(points[q][1]),
+            angle=float(worst[q]),
+            offset=float(worst_offset[q]),
+            location=dict(locations[int(worst_row[q])]),
+            bending=int(bending_count[q]),
+            checked=len(locations),
+            masters_angle=float(worst_own[q]),
+            extent=_extent(locations, np.concatenate(bending_rows[q])),
+            bending_full=None if full_bending is None else int(full_bending[q]),
+            checked_full=None if full_checked is None else int(full_checked),
+        )
+        for q in found
+    ]
+    results.sort(key=lambda b: (-round(b.angle, 6), b.contour, b.point))
+    return results
+
+
+def _smooth_counts(masters, points, locations, weights, angle, offset) -> np.ndarray:
+    if weights is None:
+        weights = master_scalars_at(masters.model, locations)
+    counts = np.zeros(len(points), dtype=np.int64)
+    for _rows, _a, _o, bending, _own in _smooth_chunks(masters, points, weights, angle, offset):
+        counts += bending.sum(axis=0)
+    return counts
+
+
+def smooth_bends_counts(
+    masters: GlyphMasters,
+    bends: Sequence[SmoothBend],
+    locations: Sequence[dict[str, float]],
+    weights: np.ndarray | None = None,
+    *,
+    angle: float | None = None,
+    offset: float | None = None,
+) -> list[SmoothBend]:
+    """``bends`` with `SmoothBend.bending_full` and ``checked_full`` counted on
+    ``locations``: what `buried_points_counts` is for 4.27."""
+    from .smooth import BEND_ANGLE, SMOOTH_OFFSET
+
+    angle = BEND_ANGLE if angle is None else angle
+    offset = SMOOTH_OFFSET if offset is None else offset
+    if not bends:
+        return []
+    counts = _smooth_counts(
+        masters, [(b.contour, b.point) for b in bends], locations, weights, angle, offset
+    )
+    return [
+        dataclasses.replace(b, bending_full=int(n), checked_full=len(locations))
+        for b, n in zip(bends, counts, strict=True)
+    ]
+
+
+def _extent(locations, rows) -> dict:
+    """{axis: (from, to)}: the span of the given locations on each axis."""
+    extent = {}
+    for axis in locations[int(rows[0])]:
+        values = [locations[int(i)][axis] for i in rows]
+        extent[axis] = (float(min(values)), float(max(values)))
+    return extent
