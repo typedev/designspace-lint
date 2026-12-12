@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `bend_offset` (`--bend-offset`): 4.37's offset threshold alone, so a host
+  can keep 4.38 above the rounding of derived masters (`smooth_offset`) and
+  still see short sides that bend between masters, where nothing is
+  rounded. None keeps today's behaviour: 4.37 takes `smooth_offset`, else
+  the default 1.5. raw_data `offsetThreshold` gives each row's value in
+  force; a `glyphs=` run honours it.
+
+### For consumers
+
+- New keyword argument `bend_offset` (default None) on `Linter`, `lint`,
+  `iter_lint`, `lint_path`. `smooth_offset` without it means what it meant
+  in 0.16.0.
+
 ## [0.16.0] - 2026-12-12
 
 Font-Rover's follow-up on the smooth-point checks: their thresholds become

@@ -361,6 +361,7 @@ class GlyphsChecker(BaseChecker):
     smooth_offset: float | None = None
     smooth_angle: float | None = None
     bend_angle: float | None = None
+    bend_offset: float | None = None
 
     def check(self) -> Iterator[CheckResult]:
         """Run all glyph compatibility checks."""

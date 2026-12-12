@@ -296,7 +296,7 @@ class TopologyChecker(GlyphsChecker):
                 weights=weights,
                 full_locations=locations if every_master_full else None,
                 angle=self.bend_angle,
-                offset=self.smooth_offset,
+                offset=self._bend_offset(),
             )
             if bends and not every_master_full:
                 bends = topology.smooth_bends_counts(
@@ -304,7 +304,7 @@ class TopologyChecker(GlyphsChecker):
                     bends,
                     *full_lattice(),
                     angle=self.bend_angle,
-                    offset=self.smooth_offset,
+                    offset=self._bend_offset(),
                 )
             # rounded once, so the text and raw_data say the same
             bends = [
@@ -577,6 +577,10 @@ class TopologyChecker(GlyphsChecker):
             "make this notch by itself; make the contours correspond first."
         )
 
+    def _bend_offset(self) -> float | None:
+        """4.37's offset threshold: ``bend_offset``, else ``smooth_offset``; None for the default."""
+        return self.smooth_offset if self.bend_offset is None else self.bend_offset
+
     def _bend_result(self, glyph_name, bends, user_of, found, ends_of) -> CheckResult:
         from ..smooth import BEND_ANGLE, SMOOTH_OFFSET
 
@@ -610,7 +614,9 @@ class TopologyChecker(GlyphsChecker):
             "location": user_of(worst.location),
             "normalizedLocation": dict(worst.location),
             "angleThreshold": BEND_ANGLE if self.bend_angle is None else self.bend_angle,
-            "offsetThreshold": SMOOTH_OFFSET if self.smooth_offset is None else self.smooth_offset,
+            "offsetThreshold": SMOOTH_OFFSET
+            if self._bend_offset() is None
+            else self._bend_offset(),
             "points": [
                 {
                     "contour": b.contour,

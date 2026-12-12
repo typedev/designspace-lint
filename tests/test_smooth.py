@@ -287,6 +287,8 @@ def test_the_command_line_takes_the_thresholds(monkeypatch, capsys):
     assert rows[0]["raw_data"]["angleThreshold"] == 2.5
     with pytest.raises(SystemExit):
         cli.main(["x.designspace", "--bend-angle", "-3"])
+    with pytest.raises(SystemExit):
+        cli.main(["x.designspace", "--bend-offset", "x"])
 
 
 def test_each_contributing_masters_own_turn_is_given():
@@ -297,3 +299,21 @@ def test_each_contributing_masters_own_turn_is_given():
     assert [t["sourceName"] for t in turns] == ["Bold", "Light"]  # largest first
     assert turns[0]["angle"] == pytest.approx(1.72, abs=0.01)
     assert point["mastersAngle"] == turns[0]["angle"]
+
+
+def test_the_bends_between_masters_can_have_their_own_offset():
+    entry = _entry(
+        ("Light", 0, _o(before=(200, 0), after=(310, 3))),  # 3 units off in Light
+        ("Bold", 1000, ALONG_Y),
+    )
+    run = dict(topology=True, phases=["glyphs", "topology"])
+    rows = [r for r in lint(entry, **run, smooth_offset=5, bend_offset=1.5) if r.category == 4]
+    assert not [r for r in rows if r.code == SMOOTH_POINT_BENT]  # 3 < 5 in the master
+    (between,) = [r for r in rows if r.code == SMOOTH_POINT_BENDS]
+    assert between.raw_data["offsetThreshold"] == 1.5
+    # without bend_offset, 4.37 takes smooth_offset as before
+    (same,) = _between(entry, smooth_offset=5)
+    assert same.raw_data["offsetThreshold"] == 5
+    assert _between(entry, smooth_offset=1000) == []
+    assert _between(entry, smooth_offset=1000, bend_offset=1.5)
+    assert _between(entry, glyphs=["o"], smooth_offset=1000, bend_offset=1.5)

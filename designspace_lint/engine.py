@@ -136,6 +136,7 @@ class Linter:
         smooth_offset: float | None = None,
         smooth_angle: float | None = None,
         bend_angle: float | None = None,
+        bend_offset: float | None = None,
     ):
         """
         Args:
@@ -170,13 +171,17 @@ class Linter:
                 between master values at once above it), None for the whole
                 product always, or an int for at most that many axes at once.
             smooth_offset: units the shorter side of a smooth point must end
-                off the line of the other for 4.37 and 4.38 to count it as
-                bent (default `smooth.SMOOTH_OFFSET`).
+                off the line of the other for 4.38 to count it as bent, and
+                for 4.37 when ``bend_offset`` is None (default
+                `smooth.SMOOTH_OFFSET`).
             smooth_angle: degrees a smooth point must turn by in a master for
                 4.38 (default `smooth.SMOOTH_ANGLE`).
             bend_angle: degrees a smooth point must turn by between masters
                 beyond its turn in the masters around for 4.37 (default
                 `smooth.BEND_ANGLE`).
+            bend_offset: the offset for 4.37 alone: between masters nothing
+                is rounded, so it can be lower than 4.38's (default
+                ``smooth_offset``).
         """
         self._entry = designspace
         self._path = path or (designspace.path if designspace else None)
@@ -207,6 +212,7 @@ class Linter:
             ("smooth_offset", smooth_offset),
             ("smooth_angle", smooth_angle),
             ("bend_angle", bend_angle),
+            ("bend_offset", bend_offset),
         ):
             if value is not None and not (isinstance(value, (int, float)) and value >= 0):
                 raise ValueError(f"{name} must be a number, 0 or more, not {value!r}")
@@ -214,6 +220,7 @@ class Linter:
             "smooth_offset": smooth_offset,
             "smooth_angle": smooth_angle,
             "bend_angle": bend_angle,
+            "bend_offset": bend_offset,
         }
 
         self._selected: set[str] | None = None

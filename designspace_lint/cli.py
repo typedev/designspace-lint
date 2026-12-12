@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="UNITS",
         help="Units a smooth point's shorter side must end off line to count as bent "
-        "(4.37, 4.38; default 1.5)",
+        "(4.38, and 4.37 without --bend-offset; default 1.5)",
     )
     parser.add_argument(
         "--smooth-angle",
@@ -136,6 +136,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Degrees a smooth point must turn by between masters beyond the masters "
         "around (4.37; default 5)",
     )
+    parser.add_argument(
+        "--bend-offset",
+        type=_non_negative,
+        default=None,
+        metavar="UNITS",
+        help="The same for 4.37 alone (default: --smooth-offset)",
+    )
     args = parser.parse_args(argv)
 
     from . import lint_path
@@ -151,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             smooth_offset=args.smooth_offset,
             smooth_angle=args.smooth_angle,
             bend_angle=args.bend_angle,
+            bend_offset=args.bend_offset,
         )
     except (FileNotFoundError, ImportError) as exc:
         print(f"designspace-lint: {exc}", file=sys.stderr)

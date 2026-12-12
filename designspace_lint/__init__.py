@@ -93,6 +93,7 @@ def iter_lint(
     smooth_offset=None,
     smooth_angle=None,
     bend_angle=None,
+    bend_offset=None,
 ):
     """Yield problems one at a time, as they are found.
 
@@ -124,12 +125,13 @@ def iter_lint(
             axes between master values at once above that), None (the whole
             product), or an int.
         smooth_offset: units a smooth point's shorter side must end off the
-            line of the other for 4.37/4.38 (default
-            :data:`smooth.SMOOTH_OFFSET`).
+            line of the other for 4.38, and for 4.37 when ``bend_offset`` is
+            None (default :data:`smooth.SMOOTH_OFFSET`).
         smooth_angle: degrees a smooth point must turn by in a master for
             4.38 (default :data:`smooth.SMOOTH_ANGLE`).
         bend_angle: degrees it must turn by between masters beyond the
             masters around for 4.37 (default :data:`smooth.BEND_ANGLE`).
+        bend_offset: the offset for 4.37 alone (default ``smooth_offset``).
 
     Yields:
         :class:`CheckResult`, in phase order.
@@ -147,6 +149,7 @@ def iter_lint(
         smooth_offset=smooth_offset,
         smooth_angle=smooth_angle,
         bend_angle=bend_angle,
+        bend_offset=bend_offset,
     )
     yield from linter.run(on_phase=on_phase, on_progress=on_progress)
 
@@ -167,6 +170,7 @@ def lint(
     smooth_offset=None,
     smooth_angle=None,
     bend_angle=None,
+    bend_offset=None,
 ) -> list[CheckResult]:
     """Every problem in a designspace whose fonts are already open."""
     return list(
@@ -185,6 +189,7 @@ def lint(
             smooth_offset=smooth_offset,
             smooth_angle=smooth_angle,
             bend_angle=bend_angle,
+            bend_offset=bend_offset,
         )
     )
 
@@ -205,6 +210,7 @@ def lint_path(
     smooth_offset=None,
     smooth_angle=None,
     bend_angle=None,
+    bend_offset=None,
 ) -> list[CheckResult]:
     """Open a .designspace file and check it.
 
@@ -226,6 +232,7 @@ def lint_path(
         smooth_offset=smooth_offset,
         smooth_angle=smooth_angle,
         bend_angle=bend_angle,
+        bend_offset=bend_offset,
     )
 
 
