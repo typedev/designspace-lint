@@ -142,6 +142,10 @@ def test_a_point_straight_in_both_masters_bends_between_them():
     )
     assert point["offset"] > 30
     assert point["mastersAngle"] == 0.0
+    assert point["mastersTurn"] == [
+        {"sourceName": "Light", "angle": 0.0},
+        {"sourceName": "Bold", "angle": 0.0},
+    ]
     # sampled at 0, the quarters and 1000: bends at the three quarters
     assert (point["bending"], point["checked"]) == (3, 5)
     assert (point["bendingFull"], point["checkedFull"]) == (3, 5)
@@ -208,3 +212,88 @@ def test_a_host_can_measure_one_glyph_with_the_same_rule():
     coarse = topology.sample_locations(masters, quarters=False)
     (counted,) = topology.smooth_bends_counts(masters, [bend], coarse)
     assert (counted.bending_full, counted.checked_full) == (1, 3)
+
+
+# --- the thresholds are the run's ---------------------------------------------
+
+
+def _offset_3_and_20():
+    """Light: 17° on a 10-unit side, 3 units off line; Bold: 63°, 20 units off."""
+    return _entry(
+        ("Light", 0, _o(before=(200, 0), after=(310, 3))),
+        ("Bold", 1000, _o(before=(200, 0), after=(310, 20))),
+    )
+
+
+def test_the_offset_threshold_applies_master_by_master():
+    entry = _offset_3_and_20()
+    (both,) = _codes(entry, SMOOTH_POINT_BENT)
+    assert [m["sourceName"] for m in both.raw_data["points"][0]["mastersBent"]] == ["Bold", "Light"]
+
+    (bold,) = _codes(entry, SMOOTH_POINT_BENT, smooth_offset=5)
+    assert bold.raw_data["offsetThreshold"] == 5
+    assert bold.raw_data["angleThreshold"] == smooth.SMOOTH_ANGLE
+    assert [m["sourceName"] for m in bold.raw_data["points"][0]["mastersBent"]] == ["Bold"]
+
+    assert _codes(entry, SMOOTH_POINT_BENT, smooth_offset=25) == []  # no master left
+    assert _codes(entry, SMOOTH_POINT_BENT, smooth_angle=70) == []
+
+
+def test_a_run_for_one_glyph_keeps_the_thresholds():
+    (finding,) = _codes(_offset_3_and_20(), SMOOTH_POINT_BENT, glyphs=["o"], smooth_offset=5)
+    assert finding.raw_data["offsetThreshold"] == 5
+    assert len(finding.raw_data["points"][0]["mastersBent"]) == 1
+
+
+def test_the_text_and_raw_data_give_the_same_numbers():
+    (finding,) = _codes(_offset_3_and_20(), SMOOTH_POINT_BENT)
+    point = finding.raw_data["points"][0]
+    assert f"{point['angle']:.1f}°" in finding.description
+    for master in point["mastersBent"]:
+        assert f"{master['angle']:.1f}° ({master['offset']:.1f} units)" in finding.details
+    (between,) = _between(_entry(("Light", 0, ALONG_X), ("Bold", 1000, ALONG_Y)))
+    point = between.raw_data["points"][0]
+    assert f"{point['angle']:.1f}°" in between.description
+    assert f"{point['offset']:.1f} units off line" in between.details
+
+
+def test_the_bend_thresholds_are_the_runs():
+    entry = _entry(("Light", 0, ALONG_X), ("Bold", 1000, ALONG_Y))  # 78.6° halfway
+    (finding,) = _between(entry, bend_angle=10, smooth_offset=2.5)
+    assert finding.raw_data["angleThreshold"] == 10
+    assert finding.raw_data["offsetThreshold"] == 2.5
+    assert _between(entry, bend_angle=80) == []
+    assert _between(entry, smooth_offset=1000) == []
+    assert _between(entry, glyphs=["o"], bend_angle=80) == []
+
+
+def test_a_threshold_must_be_a_number_of_zero_or_more():
+    from designspace_lint.engine import Linter
+
+    with pytest.raises(ValueError, match="smooth_offset"):
+        Linter(designspace=_offset_3_and_20(), smooth_offset=-1)
+
+
+def test_the_command_line_takes_the_thresholds(monkeypatch, capsys):
+    import json
+
+    from designspace_lint import cli
+
+    entry = _offset_3_and_20()
+    monkeypatch.setattr("designspace_lint.lint_path", lambda path, **kwargs: lint(entry, **kwargs))
+    cli.main(["x.designspace", "--json", "--smooth-offset", "5", "--smooth-angle", "2.5"])
+    rows = [r for r in json.loads(capsys.readouterr().out) if r["code"] == "4.38"]
+    assert rows[0]["raw_data"]["offsetThreshold"] == 5
+    assert rows[0]["raw_data"]["angleThreshold"] == 2.5
+    with pytest.raises(SystemExit):
+        cli.main(["x.designspace", "--bend-angle", "-3"])
+
+
+def test_each_contributing_masters_own_turn_is_given():
+    slightly = _o(before=(300, -10), after=(303, 100))  # 1.7° in Bold
+    (finding,) = _between(_entry(("Light", 0, ALONG_X), ("Bold", 1000, slightly)))
+    point = finding.raw_data["points"][0]
+    turns = point["mastersTurn"]
+    assert [t["sourceName"] for t in turns] == ["Bold", "Light"]  # largest first
+    assert turns[0]["angle"] == pytest.approx(1.72, abs=0.01)
+    assert point["mastersAngle"] == turns[0]["angle"]

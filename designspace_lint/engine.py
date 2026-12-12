@@ -133,6 +133,9 @@ class Linter:
         topology: bool = False,
         topology_tolerance: float | None = None,
         topology_axes_between: int | str | None = "auto",
+        smooth_offset: float | None = None,
+        smooth_angle: float | None = None,
+        bend_angle: float | None = None,
     ):
         """
         Args:
@@ -166,6 +169,14 @@ class Linter:
                 ``topology.AUTO_LIMIT`` locations per glyph, at most two axes
                 between master values at once above it), None for the whole
                 product always, or an int for at most that many axes at once.
+            smooth_offset: units the shorter side of a smooth point must end
+                off the line of the other for 4.37 and 4.38 to count it as
+                bent (default `smooth.SMOOTH_OFFSET`).
+            smooth_angle: degrees a smooth point must turn by in a master for
+                4.38 (default `smooth.SMOOTH_ANGLE`).
+            bend_angle: degrees a smooth point must turn by between masters
+                beyond its turn in the masters around for 4.37 (default
+                `smooth.BEND_ANGLE`).
         """
         self._entry = designspace
         self._path = path or (designspace.path if designspace else None)
@@ -192,6 +203,18 @@ class Linter:
             self._phases.insert(ids.index(after) + 1, TOPOLOGY_PHASE)
         self._topology_tolerance = topology_tolerance
         self._topology_axes_between = topology_axes_between
+        for name, value in (
+            ("smooth_offset", smooth_offset),
+            ("smooth_angle", smooth_angle),
+            ("bend_angle", bend_angle),
+        ):
+            if value is not None and not (isinstance(value, (int, float)) and value >= 0):
+                raise ValueError(f"{name} must be a number, 0 or more, not {value!r}")
+        self._smooth = {
+            "smooth_offset": smooth_offset,
+            "smooth_angle": smooth_angle,
+            "bend_angle": bend_angle,
+        }
 
         self._selected: set[str] | None = None
         if phases is not None:
@@ -353,6 +376,9 @@ class Linter:
         if phase_id == "topology":
             checker.tolerance = self._topology_tolerance
             checker.axes_between = self._topology_axes_between
+        if phase_id in ("glyphs", "topology"):
+            for name, value in self._smooth.items():
+                setattr(checker, name, value)
         if self._glyphs is not None and phase_id in GLYPH_PHASES:
             checker.only_glyphs = set(self._glyphs)
         return checker

@@ -1875,6 +1875,9 @@ class SmoothBend:
     #: `bending` and `checked` on ``full_locations``, when given; None otherwise.
     bending_full: int | None = None
     checked_full: int | None = None
+    #: ((source, angle), ...): each master contributing at the worst location
+    #: and the point's turn in it, degrees, largest first.
+    masters_turn: tuple = ()
 
 
 def _turns(before: np.ndarray, point: np.ndarray, after: np.ndarray):
@@ -2010,6 +2013,18 @@ def smooth_bends(
             masters, chosen, full_locations, full_weights, angle, offset
         )
         full_checked = len(full_locations)
+    in_masters = smooth_master_angles(masters, points)  # (M, K)
+
+    def masters_turn(q):
+        w = weights[int(worst_row[q])]
+        turns = [
+            (masters.sources[m], float(in_masters[m, q]))
+            for m in range(len(w))
+            if abs(w[m]) > _WEIGHT_EPSILON
+        ]
+        turns.sort(key=lambda t: -t[1])
+        return tuple(turns)
+
     results = [
         SmoothBend(
             contour=int(points[q][0]),
@@ -2023,6 +2038,7 @@ def smooth_bends(
             extent=_extent(locations, np.concatenate(bending_rows[q])),
             bending_full=None if full_bending is None else int(full_bending[q]),
             checked_full=None if full_checked is None else int(full_checked),
+            masters_turn=masters_turn(q),
         )
         for q in found
     ]

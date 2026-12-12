@@ -61,6 +61,16 @@ def _axes_between(value: str):
     return number
 
 
+def _non_negative(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number, not {value!r}") from None
+    if not number >= 0:
+        raise argparse.ArgumentTypeError("expected a number, 0 or more")
+    return number
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="designspace-lint",
@@ -103,6 +113,29 @@ def main(argv: list[str] | None = None) -> int:
         "all (the whole product), a number, or auto (all while that stays small, 2 above; "
         "the default)",
     )
+    parser.add_argument(
+        "--smooth-offset",
+        type=_non_negative,
+        default=None,
+        metavar="UNITS",
+        help="Units a smooth point's shorter side must end off line to count as bent "
+        "(4.37, 4.38; default 1.5)",
+    )
+    parser.add_argument(
+        "--smooth-angle",
+        type=_non_negative,
+        default=None,
+        metavar="DEGREES",
+        help="Degrees a smooth point must turn by in a master (4.38; default 2)",
+    )
+    parser.add_argument(
+        "--bend-angle",
+        type=_non_negative,
+        default=None,
+        metavar="DEGREES",
+        help="Degrees a smooth point must turn by between masters beyond the masters "
+        "around (4.37; default 5)",
+    )
     args = parser.parse_args(argv)
 
     from . import lint_path
@@ -115,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
             topology=args.topology,
             topology_tolerance=args.topology_tolerance,
             topology_axes_between=args.topology_axes_between,
+            smooth_offset=args.smooth_offset,
+            smooth_angle=args.smooth_angle,
+            bend_angle=args.bend_angle,
         )
     except (FileNotFoundError, ImportError) as exc:
         print(f"designspace-lint: {exc}", file=sys.stderr)

@@ -27,6 +27,7 @@ locations per glyph.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Iterator
 
@@ -294,9 +295,28 @@ class TopologyChecker(GlyphsChecker):
                 locations=locations,
                 weights=weights,
                 full_locations=locations if every_master_full else None,
+                angle=self.bend_angle,
+                offset=self.smooth_offset,
             )
             if bends and not every_master_full:
-                bends = topology.smooth_bends_counts(glyph_masters, bends, *full_lattice())
+                bends = topology.smooth_bends_counts(
+                    glyph_masters,
+                    bends,
+                    *full_lattice(),
+                    angle=self.bend_angle,
+                    offset=self.smooth_offset,
+                )
+            # rounded once, so the text and raw_data say the same
+            bends = [
+                dataclasses.replace(
+                    b,
+                    angle=round(b.angle, 2),
+                    offset=round(b.offset, 2),
+                    masters_angle=round(b.masters_angle, 2),
+                    masters_turn=tuple((name, round(a, 2)) for name, a in b.masters_turn),
+                )
+                for b in bends
+            ]
         if not (surfacing or wandering or turnovers or loops or crossings or bends):
             return
 
@@ -589,15 +609,16 @@ class TopologyChecker(GlyphsChecker):
             "glyphName": glyph_name,
             "location": user_of(worst.location),
             "normalizedLocation": dict(worst.location),
-            "angleThreshold": BEND_ANGLE,
-            "offsetThreshold": SMOOTH_OFFSET,
+            "angleThreshold": BEND_ANGLE if self.bend_angle is None else self.bend_angle,
+            "offsetThreshold": SMOOTH_OFFSET if self.smooth_offset is None else self.smooth_offset,
             "points": [
                 {
                     "contour": b.contour,
                     "point": b.point,
-                    "angle": round(b.angle, 2),
-                    "offset": round(b.offset, 2),
-                    "mastersAngle": round(b.masters_angle, 2),
+                    "angle": b.angle,
+                    "offset": b.offset,
+                    "mastersAngle": b.masters_angle,
+                    "mastersTurn": [{"sourceName": name, "angle": a} for name, a in b.masters_turn],
                     "location": user_of(b.location),
                     "normalizedLocation": dict(b.location),
                     "bending": b.bending,

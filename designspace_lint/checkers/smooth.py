@@ -36,15 +36,20 @@ def bent_smooth_result(
     """4.38 for one glyph over the masters that draw it, or None."""
     from ..smooth import SMOOTH_ANGLE, SMOOTH_OFFSET, bent_smooth_points
 
+    angle = SMOOTH_ANGLE if checker.smooth_angle is None else checker.smooth_angle
+    offset = SMOOTH_OFFSET if checker.smooth_offset is None else checker.smooth_offset
     by_point: dict[tuple[int, int], list[tuple[str, str, float, float]]] = {}
     for source, outline in outlines:
-        bends = bent_smooth_points(outline.contours, outline.smooth)
+        bends = bent_smooth_points(outline.contours, outline.smooth, angle, offset)
         if not bends:
             continue
         name = checker._designspace_name(source)
         label = checker._label(source)
         for b in bends:
-            by_point.setdefault((b.contour, b.point), []).append((name, label, b.angle, b.offset))
+            # rounded once, so the text and raw_data say the same
+            by_point.setdefault((b.contour, b.point), []).append(
+                (name, label, round(b.angle, 2), round(b.offset, 2))
+            )
     if not by_point:
         return None
     points = []
@@ -75,16 +80,16 @@ def bent_smooth_result(
     raw = {
         "glyphName": glyph_name,
         "sourceName": worst_name,
-        "angleThreshold": SMOOTH_ANGLE,
-        "offsetThreshold": SMOOTH_OFFSET,
+        "angleThreshold": angle,
+        "offsetThreshold": offset,
         "points": [
             {
                 "contour": contour,
                 "point": point,
-                "angle": round(masters[0][2], 2),
-                "offset": round(masters[0][3], 2),
+                "angle": masters[0][2],
+                "offset": masters[0][3],
                 "mastersBent": [
-                    {"sourceName": name, "angle": round(angle, 2), "offset": round(offset, 2)}
+                    {"sourceName": name, "angle": angle, "offset": offset}
                     for name, _label, angle, offset in masters
                 ],
             }

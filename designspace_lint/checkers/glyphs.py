@@ -356,6 +356,11 @@ class GlyphsChecker(BaseChecker):
 
     #: Set by the engine for `lint(..., glyphs=[...])`: check only these.
     only_glyphs: set[str] | None = None
+    #: The smooth-point thresholds (4.37, 4.38), set by the engine; None for
+    #: `smooth`'s defaults.
+    smooth_offset: float | None = None
+    smooth_angle: float | None = None
+    bend_angle: float | None = None
 
     def check(self) -> Iterator[CheckResult]:
         """Run all glyph compatibility checks."""
